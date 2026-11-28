@@ -1,6 +1,9 @@
 # flow~ (Android)
 
-Нативный Android-клиент Яндекс Музыки, написанный на **Kotlin**, **Jetpack Compose** и **AndroidX Media3**. Порт нативного macOS-клиента `YandexMusicMac` (`flow~`).
+Нативный Android-клиент Яндекс Музыки, написанный на **Kotlin**, **Jetpack Compose** и **AndroidX Media3**. Порт нативного macOS-клиента **[`YandexMusicMac` (`flow~`)](https://github.com/GTE159/YandexMusicMac)**.
+
+> [!IMPORTANT]
+> **Синхронизация с macOS (FlowSync):** приложение работает в паре с нативным macOS-клиентом **[`flow~` (YandexMusicMac)](https://github.com/GTE159/YandexMusicMac)** (начиная с версии **v3.0**) по локальной сети — поддерживаются бесшовная передача воспроизведения (State Handoff), пульт управления с экрана блокировки, синхронизация лайков, Wake-on-LAN и общий пул Bluetooth-наушников.
 
 > [!NOTE]
 > Это неофициальный клиент для личного и образовательного использования. Проект не аффилирован с ООО «Яндекс» и сервисом Яндекс Музыка.
@@ -10,7 +13,7 @@
 
 ## Основные возможности
 
-- **Синхронизация и Handoff с macOS (`YandexMusicMac` · FlowSync v1):**
+- **Синхронизация и Handoff с macOS ([`YandexMusicMac`](https://github.com/GTE159/YandexMusicMac) · FlowSync v1):**
   - **Обнаружение в LAN и защищённое сопряжение:** автоматический поиск Mac по **mDNS / Bonjour** (`_flowsync._tcp.` через `NsdManager`), локальный WebSocket, первичный pairing по 6-значному PIN, проверка совпадения аккаунта (`uidHash`), challenge-response на базе **HMAC-SHA256** и хранение общего ключа в Android Keystore (`FlowSyncKeyStore`).
   - **Бесшовный State Handoff:** передача текущего трека, позиции, очереди и контекста волны между Android и Mac без перегона аудио по Bluetooth — активное устройство воспроизводит оригинальный поток (Lossless FLAC / AAC) напрямую с CDN или из своего `.ymo`-кэша, с транзакционным откатом при сбоях.
   - **Remote Control с телефона:** управление воспроизведением, громкостью и переключением треков на Mac прямо с Android (включая экран блокировки и шторку уведомлений через `MediaSessionService`).
