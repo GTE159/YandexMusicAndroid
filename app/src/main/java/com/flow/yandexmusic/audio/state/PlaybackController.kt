@@ -1,0 +1,1564 @@
+package com.flow.yandexmusic.audio.state
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.HttpDataSource
+import com.flow.yandexmusic.audio.datasource.OfflineEncryptedDataSource
+import com.flow.yandexmusic.audio.dsp.EqualizerParameterBridge
+import com.flow.yandexmusic.audio.dsp.EqualizerPresets
+import com.flow.yandexmusic.audio.output.AndroidAudioDeviceManager
+import com.flow.yandexmusic.audio.service.CrossfadeOrchestrator
+import com.flow.yandexmusic.audio.service.FlowPlaybackService
+import com.flow.yandexmusic.audio.service.OrchestratorListener
+import com.flow.yandexmusic.data.auth.AuthService
+import com.flow.yandexmusic.data.auth.SessionLifecycleListener
+import com.flow.yandexmusic.data.local.FlowUserSettings
+import com.flow.yandexmusic.data.local.SettingsDataStore
+import com.flow.yandexmusic.data.network.YMNetworkClient
+import com.flow.yandexmusic.domain.model.OfflineTrackID
+import com.flow.yandexmusic.domain.model.YMAPIException
+import com.flow.yandexmusic.domain.model.YMCoverSize
+import com.flow.yandexmusic.domain.model.YMDownloadInfo
+import com.flow.yandexmusic.domain.model.YMTrack
+import com.flow.yandexmusic.domain.model.YMWaveContext
+import com.flow.yandexmusic.domain.model.YMWaveTrackOutcome
+import com.flow.yandexmusic.domain.model.YMWaveVibePreset
+import com.flow.yandexmusic.sync.AudioOutputInfoDTO
+import com.flow.yandexmusic.sync.AudioTransportKindDTO
+import com.flow.yandexmusic.sync.CommandPayload
+import com.flow.yandexmusic.sync.FlowSyncQueueWindow
+import com.flow.yandexmusic.sync.FlowSyncRepeatMode
+import com.flow.yandexmusic.sync.HandoffAbortReason
+import com.flow.yandexmusic.sync.PlaybackStateSnapshot
+import com.flow.yandexmusic.sync.RotorSyncDTO
+import com.flow.yandexmusic.sync.SyncTrackDTO
+import com.flow.yandexmusic.sync.WaveContextDTO
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+import javax.inject.Singleton
+
+enum class FlowRepeatMode(val title: String) {
+    OFF("Без повтора"),
+    ALL("Повтор очереди"),
+    ONE("Повтор трека");
+
+    fun next(): FlowRepeatMode = when (this) {
+        OFF -> ALL
+        ALL -> ONE
+        ONE -> OFF
+    }
+}
+
+@Immutable
+data class PlayerAudioFormatBadge(
+    val codec: String,
+    val bitrateKbps: Int,
+    val isLossless: Boolean,
+    val isOffline: Boolean,
+    val isBitPerfectUsb: Boolean
+)
+
+/**
+ * Clean public playback facade used by UI screens, ViewModels, Wave controller, and repositories.
+ * Leaves room for future remote/Handoff extensions cleanly without coupling UI to ExoPlayer internals.
+ */
+@Singleton
+class PlaybackController @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val orchestrator: CrossfadeOrchestrator,
+    private val networkClient: YMNetworkClient,
+    private val settingsDataStore: SettingsDataStore,
+    private val authService: AuthService,
+    private val equalizerBridge: EqualizerParameterBridge,
+    private val audioDeviceManager: AndroidAudioDeviceManager,
+    val progressTracker: PlaybackProgressTracker
+) : SessionLifecycleListener {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _queue = MutableStateFlow<List<YMTrack>>(emptyList())
+    val queue: StateFlow<List<YMTrack>> = _queue.asStateFlow()
+
+    private val _currentIndex = MutableStateFlow(0)
+    val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
+
+    private val _currentTrack = MutableStateFlow<YMTrack?>(null)
+    val currentTrack: StateFlow<YMTrack?> = _currentTrack.asStateFlow()
+
+    private val _isPlaying = MutableStateFlow(false)
+    val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    private val _isShuffleEnabled = MutableStateFlow(false)
+    val isShuffleEnabled: StateFlow<Boolean> = _isShuffleEnabled.asStateFlow()
+
+    private val _repeatMode = MutableStateFlow(FlowRepeatMode.OFF)
+    val repeatMode: StateFlow<FlowRepeatMode> = _repeatMode.asStateFlow()
+
+    private val _isWaveMode = MutableStateFlow(false)
+    val isWaveMode: StateFlow<Boolean> = _isWaveMode.asStateFlow()
+
+    private val _activeWaveContext = MutableStateFlow<YMWaveContext>(YMWaveContext.MyWaveDefault)
+    val activeWaveContext: StateFlow<YMWaveContext> = _activeWaveContext.asStateFlow()
+
+    private val _activeWaveVibe = MutableStateFlow(YMWaveVibePreset.DEFAULT_WAVE)
+    val activeWaveVibe: StateFlow<YMWaveVibePreset> = _activeWaveVibe.asStateFlow()
+
+    private val _currentStreamInfo = MutableStateFlow<YMDownloadInfo?>(null)
+    val currentStreamInfo: StateFlow<YMDownloadInfo?> = _currentStreamInfo.asStateFlow()
+
+    private val _availableStreamInfos = MutableStateFlow<List<YMDownloadInfo>>(emptyList())
+    val availableStreamInfos: StateFlow<List<YMDownloadInfo>> = _availableStreamInfos.asStateFlow()
+
+    private val _isCurrentOffline = MutableStateFlow(false)
+    val isCurrentOffline: StateFlow<Boolean> = _isCurrentOffline.asStateFlow()
+
+    private val _showSubscriptionRequiredDialog = MutableStateFlow(false)
+    val showSubscriptionRequiredDialog: StateFlow<Boolean> = _showSubscriptionRequiredDialog.asStateFlow()
+
+    private val _audioFormatBadge = MutableStateFlow<PlayerAudioFormatBadge?>(null)
+    val audioFormatBadge: StateFlow<PlayerAudioFormatBadge?> = _audioFormatBadge.asStateFlow()
+
+    private val _isRemoteControlled = MutableStateFlow(false)
+    val isRemoteControlledFlow: StateFlow<Boolean> = _isRemoteControlled.asStateFlow()
+    val isRemoteControlled: Boolean
+        get() = _isRemoteControlled.value
+
+    private val _remoteOwnerName = MutableStateFlow<String?>(null)
+    val remoteOwnerName: StateFlow<String?> = _remoteOwnerName.asStateFlow()
+
+    private val _remoteOutputInfo = MutableStateFlow<AudioOutputInfoDTO?>(null)
+    val remoteOutputInfo: StateFlow<AudioOutputInfoDTO?> = _remoteOutputInfo.asStateFlow()
+
+    private val _remoteVolume = MutableStateFlow(1.0f)
+    val remoteVolume: StateFlow<Float> = _remoteVolume.asStateFlow()
+
+    private val _isRemoteVolumeFixed = MutableStateFlow(false)
+    val isRemoteVolumeFixed: StateFlow<Boolean> = _isRemoteVolumeFixed.asStateFlow()
+
+    @Volatile
+    var waveDelegate: PlaybackWaveDelegate? = null
+
+    @Volatile
+    var libraryDelegate: PlaybackLibraryDelegate? = null
+
+    @Volatile
+    var remoteCommandDelegate: PlaybackRemoteDelegate? = null
+
+    var queueVersion: Long = 0L
+        private set
+
+    var lastPlayActionAtMs: Long? = null
+        private set
+
+    private var remoteQueueWindowStart: Int = 0
+    private var preparedHandoffTrackId: String? = null
+    private var preparedHandoffMedia: ResolvedTrackMedia? = null
+
+    private var sessionLikeStateObserver: ((Boolean) -> Unit)? = null
+
+    private var latestSettings: FlowUserSettings = FlowUserSettings()
+    private var unshuffledQueue: List<YMTrack> = emptyList()
+    private var manuallyPinnedWaveCleanIds: MutableSet<String> = mutableSetOf()
+    private var continuationSource: QueueContinuationSource = QueueContinuationSource.None
+    private var isContinuationFetching: Boolean = false
+    private var pendingContinuationAdvance: Boolean = false
+    private var pendingWaveAdvance: Boolean = false
+
+    private var currentLoadJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var progressPollingJob: Job? = null
+    private var nextPreloadedItem: MediaItem? = null
+    private var nextPreloadedCleanId: String? = null
+    private var nextPreloadedInfo: YMDownloadInfo? = null
+    private var nextPreloadedAllInfos: List<YMDownloadInfo> = emptyList()
+    private var nextPreloadedOffline: Boolean = false
+
+    private var retryCount: Int = 0
+    private var suppressNextSkipTelemetry: Boolean = false
+    private var accumulatedPlayedSec: Double = 0.0
+    private var lastObservedTimeSec: Double = 0.0
+    private var hasReportedStartForCurrentTrack: Boolean = false
+    private var hasStartedService: Boolean = false
+
+    init {
+        scope.launch {
+            settingsDataStore.settingsFlow.collect { newSettings ->
+                val prev = latestSettings
+                latestSettings = newSettings
+                equalizerBridge.update(
+                    isEnabled = newSettings.eqEnabled,
+                    preampDb = newSettings.eqPreampDb,
+                    bandGainsDb = newSettings.eqBandsDb,
+                    isBypassedForBitPerfect = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
+                        newSettings.usbBitPerfectEnabled
+                )
+                audioDeviceManager.configurePolicy(
+                    preferredDeviceId = newSettings.preferredAudioDeviceId,
+                    bitPerfectEnabled = newSettings.usbBitPerfectEnabled,
+                    fixedVolumeEnabled = newSettings.usbFixedVolumeEnabled
+                )
+
+                val qualityChanged = prev.audioQualityPreset != newSettings.audioQualityPreset ||
+                    prev.audioCodecPreference != newSettings.audioCodecPreference
+                if (qualityChanged && _currentTrack.value != null && !_isCurrentOffline.value) {
+                    reloadCurrentTrackStream(forceRefresh = false, autoPlay = _isPlaying.value)
+                }
+            }
+        }
+
+        scope.launch {
+            audioDeviceManager.bitPerfectStatus.collect { bp ->
+                equalizerBridge.setBitPerfectBypass(bp.isBitPerfectActive && latestSettings.usbBitPerfectEnabled)
+                val badge = _audioFormatBadge.value
+                if (badge != null) {
+                    _audioFormatBadge.value = badge.copy(isBitPerfectUsb = bp.isBitPerfectActive)
+                }
+            }
+        }
+
+        orchestrator.setListener(object : OrchestratorListener {
+            override fun onTrackEnded(isPrimaryPlayer: Boolean) {
+                handleTrackNaturalEnd()
+            }
+
+            override fun onPlayerError(exception: PlaybackException) {
+                handlePlayerError(exception)
+            }
+
+            override fun onPlayingChanged(isPlaying: Boolean) {
+                val active = orchestrator.activePlayer()
+                val bufferingIntent = active.playWhenReady &&
+                    active.playbackState == androidx.media3.common.Player.STATE_BUFFERING
+                _isPlaying.value = isPlaying || orchestrator.isCrossfading || bufferingIntent
+                if (_isPlaying.value) {
+                    ensureProgressPolling()
+                }
+            }
+
+            override fun onIsLoadingChanged(isLoading: Boolean) {
+                if (!isLoading) {
+                    _isLoading.value = false
+                }
+            }
+
+            override fun onCrossfadeTransitionCompleted(incomingTrackId: String) {
+                commitCrossfadeToNextTrack(incomingTrackId)
+            }
+
+            override fun onExternalPauseRequested() {
+                pause()
+            }
+
+            override fun onExternalPlayRequested() {
+                play()
+            }
+        })
+    }
+
+    fun setSessionLikeStateObserver(observer: ((Boolean) -> Unit)?) {
+        sessionLikeStateObserver = observer
+    }
+
+    fun notifyLikeStateChanged(trackId: String) {
+        val current = _currentTrack.value ?: return
+        if (OfflineTrackID.clean(current.id) == OfflineTrackID.clean(trackId)) {
+            sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+        }
+    }
+
+    fun isCurrentTrackLiked(): Boolean {
+        val current = _currentTrack.value ?: return false
+        return libraryDelegate?.isLiked(current.id) ?: false
+    }
+
+    fun toggleLikeCurrentTrack() {
+        val track = _currentTrack.value ?: return
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteToggleLike(track)
+            return
+        }
+        scope.launch {
+            libraryDelegate?.toggleLike(track)
+            sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+            remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+        }
+    }
+
+    fun dismissSubscriptionDialog() {
+        _showSubscriptionRequiredDialog.value = false
+    }
+
+    fun checkSubscriptionEligibility(): Boolean {
+        val allowed = authService.hasOfflinePlusEntitlement
+        if (!allowed) {
+            _showSubscriptionRequiredDialog.value = true
+        }
+        return allowed
+    }
+
+    fun playQueue(
+        tracks: List<YMTrack>,
+        startIndex: Int = 0,
+        waveMode: Boolean = false,
+        waveContext: YMWaveContext = YMWaveContext.MyWaveDefault,
+        waveVibe: YMWaveVibePreset = YMWaveVibePreset.DEFAULT_WAVE,
+        enableShuffle: Boolean = _isShuffleEnabled.value,
+        continuation: QueueContinuationSource = QueueContinuationSource.None
+    ) {
+        val playable = tracks.filter { !it.isPlaceholder && !it.isSpacer }
+        if (playable.isEmpty()) return
+
+        if (isRemoteControlled) {
+            val clamped = startIndex.coerceIn(0, playable.lastIndex)
+            if (waveMode) {
+                remoteCommandDelegate?.onRemoteCommand(
+                    CommandPayload.startWave(
+                        context = WaveContextDTO.fromWaveContext(waveContext),
+                        vibe = waveVibe.rawValue
+                    )
+                )
+            } else {
+                val windowSlice = playable.take(200).map { track ->
+                    SyncTrackDTO.fromTrack(
+                        track = track,
+                        isLiked = libraryDelegate?.isLiked(track.id) ?: false
+                    )
+                }
+                remoteCommandDelegate?.onRemoteCommand(
+                    CommandPayload.playTrackContext(
+                        tracks = windowSlice,
+                        startIndex = clamped.coerceIn(0, windowSlice.lastIndex),
+                        sourceTitle = if (waveContext != YMWaveContext.MyWaveDefault) waveContext.title else null
+                    )
+                )
+            }
+            return
+        }
+
+        val currentBefore = _currentTrack.value
+        if (currentBefore != null && _isPlaying.value) {
+            waveDelegate?.onTrackSkipped(currentBefore, accumulatedPlayedSec)
+            if (_isWaveMode.value) {
+                waveDelegate?.onWaveTrackOutcome(
+                    currentBefore,
+                    YMWaveTrackOutcome.Skipped(accumulatedPlayedSec)
+                )
+            }
+        }
+        suppressNextSkipTelemetry = true
+
+        lastPlayActionAtMs = System.currentTimeMillis()
+        queueVersion++
+        _isWaveMode.value = waveMode
+        _activeWaveContext.value = waveContext
+        _activeWaveVibe.value = waveVibe
+        manuallyPinnedWaveCleanIds.clear()
+        continuationSource = if (waveMode) QueueContinuationSource.None else continuation
+        pendingContinuationAdvance = false
+        pendingWaveAdvance = false
+
+        val clampedStart = startIndex.coerceIn(0, playable.lastIndex)
+        if (!waveMode && enableShuffle) {
+            unshuffledQueue = playable
+            val anchor = playable[clampedStart]
+            val rest = playable.filterIndexed { idx, _ -> idx != clampedStart }.shuffled()
+            _queue.value = listOf(anchor) + rest
+            _isShuffleEnabled.value = true
+            playTrack(0)
+        } else {
+            unshuffledQueue = if (enableShuffle) playable else emptyList()
+            _isShuffleEnabled.value = !waveMode && enableShuffle
+            _queue.value = playable
+            playTrack(clampedStart)
+        }
+    }
+
+    fun playSingleTrack(track: YMTrack) {
+        playQueue(listOf(track), startIndex = 0, waveMode = false, enableShuffle = false)
+    }
+
+    fun appendToQueue(newTracks: List<YMTrack>) {
+        if (isRemoteControlled) return
+        val valid = newTracks.filter { !it.isPlaceholder && !it.isSpacer }
+        if (valid.isEmpty()) return
+        val wasWaitingWave = pendingWaveAdvance
+        pendingWaveAdvance = false
+
+        val updated = _queue.value.toMutableList().apply { addAll(valid) }
+        var newIdx = _currentIndex.value
+        if (_isWaveMode.value && newIdx > 40) {
+            val dropCount = newIdx - 10
+            if (dropCount > 0 && dropCount < updated.size) {
+                repeat(dropCount) { updated.removeAt(0) }
+                newIdx -= dropCount
+            }
+        } else if (!_isWaveMode.value && _isShuffleEnabled.value) {
+            unshuffledQueue = unshuffledQueue + valid
+        }
+
+        queueVersion++
+        _currentIndex.value = newIdx
+        _queue.value = updated
+
+        if (_isWaveMode.value && wasWaitingWave && newIdx + 1 < updated.size) {
+            playTrack(newIdx + 1)
+        } else {
+            remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+        }
+    }
+
+    fun insertNext(track: YMTrack) {
+        if (isRemoteControlled) return
+        val currentList = _queue.value.toMutableList()
+        if (currentList.isEmpty()) {
+            playSingleTrack(track)
+            return
+        }
+        val insertIdx = (_currentIndex.value + 1).coerceAtMost(currentList.size)
+        currentList.add(insertIdx, track)
+        queueVersion++
+        _queue.value = currentList
+        if (insertIdx == _currentIndex.value + 1) {
+            invalidatePreload()
+        }
+        if (!_isWaveMode.value && _isShuffleEnabled.value) {
+            unshuffledQueue = unshuffledQueue + track
+        }
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+    }
+
+    fun removeFromQueue(index: Int) {
+        if (isRemoteControlled) return
+        val list = _queue.value
+        if (index !in list.indices || index == _currentIndex.value) return
+        val mutable = list.toMutableList().apply { removeAt(index) }
+        if (index < _currentIndex.value) {
+            _currentIndex.value = (_currentIndex.value - 1).coerceAtLeast(0)
+        }
+        queueVersion++
+        _queue.value = mutable
+        if (index == _currentIndex.value + 1) {
+            invalidatePreload()
+        }
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        if (isRemoteControlled) return
+        val mutable = _queue.value.toMutableList()
+        if (fromIndex !in mutable.indices || toIndex !in mutable.indices || fromIndex == toIndex) return
+        val item = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, item)
+        val cur = _currentIndex.value
+        _currentIndex.value = when {
+            cur == fromIndex -> toIndex
+            fromIndex < cur && toIndex >= cur -> cur - 1
+            fromIndex > cur && toIndex <= cur -> cur + 1
+            else -> cur
+        }
+        queueVersion++
+        _queue.value = mutable
+        invalidatePreload()
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+    }
+
+    fun injectTracksIntoActiveWave(rawTracks: List<YMTrack>): List<YMTrack> {
+        if (!_isWaveMode.value) return emptyList()
+        val valid = rawTracks.filter { !it.isPlaceholder && !it.isSpacer }
+        if (valid.isEmpty()) return emptyList()
+
+        val currentClean = _currentTrack.value?.cleanTrackId
+        val list = _queue.value
+        val curIdx = _currentIndex.value
+        if (curIdx + 1 < list.size) {
+            val upcomingClean = list.subList(curIdx + 1, list.size).map { it.cleanTrackId }.toSet()
+            manuallyPinnedWaveCleanIds.retainAll(upcomingClean)
+        } else {
+            manuallyPinnedWaveCleanIds.clear()
+        }
+
+        val seenBatch = HashSet<String>()
+        val accepted = ArrayList<YMTrack>(valid.size)
+        val toInsert = ArrayList<YMTrack>(valid.size)
+        for (track in valid) {
+            val clean = track.cleanTrackId
+            if (!seenBatch.add(clean)) continue
+            accepted.add(track)
+            if (clean != currentClean) {
+                toInsert.add(track)
+            }
+        }
+
+        if (list.isEmpty()) {
+            if (toInsert.isNotEmpty()) {
+                toInsert.forEach { manuallyPinnedWaveCleanIds.add(it.cleanTrackId) }
+                _queue.value = toInsert
+                _currentIndex.value = 0
+                playTrack(0)
+            }
+            return accepted
+        }
+
+        if (toInsert.isNotEmpty()) {
+            val insertCleanSet = toInsert.map { it.cleanTrackId }.toSet()
+            val preservedPinned = if (curIdx + 1 < list.size) {
+                list.subList(curIdx + 1, list.size).filter {
+                    val c = it.cleanTrackId
+                    manuallyPinnedWaveCleanIds.contains(c) && !insertCleanSet.contains(c)
+                }
+            } else {
+                emptyList()
+            }
+            val prefix = list.subList(0, (curIdx + 1).coerceAtMost(list.size))
+            toInsert.forEach { manuallyPinnedWaveCleanIds.add(it.cleanTrackId) }
+
+            val hadPendingWave = pendingWaveAdvance
+            pendingWaveAdvance = false
+            _queue.value = prefix + preservedPinned + toInsert
+            invalidatePreload()
+
+            if (hadPendingWave && curIdx + 1 < _queue.value.size) {
+                playTrack(curIdx + 1)
+            }
+        }
+        return accepted
+    }
+
+    fun playTrack(index: Int) {
+        val list = _queue.value
+        if (index !in list.indices) return
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.playQueueIndex(remoteQueueWindowStart + index))
+            return
+        }
+        if (!checkSubscriptionEligibility()) return
+
+        orchestrator.cancelCrossfade(stopOutgoing = true)
+        pendingWaveAdvance = false
+
+        val previous = _currentTrack.value
+        if (previous != null && _isPlaying.value && !suppressNextSkipTelemetry) {
+            waveDelegate?.onTrackSkipped(previous, accumulatedPlayedSec)
+            if (_isWaveMode.value) {
+                waveDelegate?.onWaveTrackOutcome(
+                    previous,
+                    YMWaveTrackOutcome.Skipped(accumulatedPlayedSec)
+                )
+            }
+        }
+        suppressNextSkipTelemetry = false
+
+        val nextTrack = list[index]
+        lastPlayActionAtMs = System.currentTimeMillis()
+        _currentIndex.value = index
+        manuallyPinnedWaveCleanIds.remove(nextTrack.cleanTrackId)
+        _currentTrack.value = nextTrack
+        invalidatePreload()
+        retryCount = 0
+        accumulatedPlayedSec = 0.0
+        lastObservedTimeSec = 0.0
+        hasReportedStartForCurrentTrack = false
+        progressTracker.reset()
+        sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+
+        loadAndStartTrack(nextTrack, seekPositionMs = null, forceRefresh = false, autoPlay = true)
+
+        if (_isWaveMode.value && (list.size - index) <= 2) {
+            waveDelegate?.onQueueNeedsMoreTracks()
+        } else {
+            maybePrefetchContinuation()
+        }
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+    }
+
+    fun togglePlayPause() {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.togglePlayPause())
+            return
+        }
+        if (_isPlaying.value) pause() else play()
+    }
+
+    fun play() {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.play())
+            return
+        }
+        if (_currentTrack.value == null) return
+        if (!checkSubscriptionEligibility()) return
+        lastPlayActionAtMs = System.currentTimeMillis()
+        ensureServiceStarted()
+        orchestrator.play()
+        _isPlaying.value = true
+        ensureProgressPolling()
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun pause() {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.pause())
+            return
+        }
+        orchestrator.pause()
+        _isPlaying.value = false
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun seekToSeconds(seconds: Double) {
+        val track = _currentTrack.value ?: return
+        val dur = progressTracker.progress.value.durationSec
+            .takeIf { it > 0.0 }
+            ?: track.durationSeconds
+        val targetSec = seconds.coerceIn(0.0, dur.coerceAtLeast(0.0))
+        progressTracker.updateImmediateFromScrub(targetSec)
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteSeek((targetSec * 1000.0).toLong())
+            return
+        }
+        orchestrator.seekTo((targetSec * 1000.0).toLong())
+        lastObservedTimeSec = targetSec
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun next() {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.next())
+            return
+        }
+        val nextIdx = _currentIndex.value + 1
+        val list = _queue.value
+        when {
+            nextIdx < list.size -> {
+                pendingWaveAdvance = false
+                pendingContinuationAdvance = false
+                playTrack(nextIdx)
+            }
+            _isWaveMode.value -> {
+                pendingWaveAdvance = true
+                waveDelegate?.onQueueNeedsMoreTracks()
+            }
+            _repeatMode.value == FlowRepeatMode.ALL && list.isNotEmpty() -> {
+                playTrack(0)
+            }
+            continuationSource != QueueContinuationSource.None -> {
+                pendingContinuationAdvance = true
+                maybePrefetchContinuation()
+            }
+        }
+    }
+
+    fun previous() {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.previous())
+            return
+        }
+        val elapsed = progressTracker.progress.value.currentTimeSec
+        if (elapsed > 3.0) {
+            seekToSeconds(0.0)
+            return
+        }
+        val prevIdx = _currentIndex.value - 1
+        if (prevIdx >= 0) {
+            playTrack(prevIdx)
+        } else if (_repeatMode.value == FlowRepeatMode.ALL && _queue.value.isNotEmpty()) {
+            playTrack(_queue.value.lastIndex)
+        } else {
+            seekToSeconds(0.0)
+        }
+    }
+
+    fun toggleShuffle() {
+        if (_isWaveMode.value) return
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.toggleShuffle())
+            return
+        }
+        val nextState = !_isShuffleEnabled.value
+        _isShuffleEnabled.value = nextState
+        val current = _currentTrack.value
+        val curList = _queue.value
+        if (curList.isEmpty()) return
+
+        if (nextState) {
+            unshuffledQueue = curList
+            val currentClean = current?.cleanTrackId
+            val rest = curList.filter { it.cleanTrackId != currentClean }.shuffled()
+            _queue.value = if (current != null) listOf(current) + rest else rest
+            _currentIndex.value = 0
+        } else if (unshuffledQueue.isNotEmpty()) {
+            val currentClean = current?.cleanTrackId
+            _queue.value = unshuffledQueue
+            _currentIndex.value = unshuffledQueue.indexOfFirst { it.cleanTrackId == currentClean }.coerceAtLeast(0)
+            unshuffledQueue = emptyList()
+        }
+        queueVersion++
+        invalidatePreload()
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = _repeatMode.value.next()
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(
+                CommandPayload.setRepeat(FlowSyncRepeatMode.fromFlowRepeatMode(nextMode))
+            )
+            return
+        }
+        _repeatMode.value = nextMode
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun setRepeatMode(mode: FlowRepeatMode) {
+        if (isRemoteControlled) {
+            remoteCommandDelegate?.onRemoteCommand(
+                CommandPayload.setRepeat(FlowSyncRepeatMode.fromFlowRepeatMode(mode))
+            )
+            return
+        }
+        _repeatMode.value = mode
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun setVolumeNormalized(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        if (isRemoteControlled) {
+            _remoteVolume.value = clamped
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.setVolume(clamped))
+            return
+        }
+        orchestrator.setVolume(clamped)
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+    }
+
+    fun adjustVolumeNormalized(delta: Float) {
+        if (isRemoteControlled) {
+            val next = (_remoteVolume.value + delta).coerceIn(0f, 1f)
+            _remoteVolume.value = next
+            remoteCommandDelegate?.onRemoteCommand(CommandPayload.adjustVolume(delta))
+            return
+        }
+        setVolumeNormalized(orchestrator.getVolume() + delta)
+    }
+
+    fun selectStreamVariant(info: YMDownloadInfo) {
+        val track = _currentTrack.value ?: return
+        val currentPosMs = orchestrator.currentPositionMs()
+        val wasPlaying = _isPlaying.value
+        loadAndStartTrack(
+            track = track,
+            seekPositionMs = currentPosMs,
+            forceRefresh = false,
+            autoPlay = wasPlaying,
+            specificVariant = info
+        )
+    }
+
+    fun reloadCurrentTrackStream(forceRefresh: Boolean = false, autoPlay: Boolean = _isPlaying.value) {
+        val track = _currentTrack.value ?: return
+        val posMs = orchestrator.currentPositionMs()
+        loadAndStartTrack(track = track, seekPositionMs = posMs, forceRefresh = forceRefresh, autoPlay = autoPlay)
+    }
+
+    fun updateEqualizer(
+        enabled: Boolean,
+        presetId: String,
+        preampDb: Float,
+        bandsDb: List<Float>
+    ) {
+        equalizerBridge.update(
+            isEnabled = enabled,
+            preampDb = preampDb,
+            bandGainsDb = bandsDb,
+            isBypassedForBitPerfect = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
+                latestSettings.usbBitPerfectEnabled
+        )
+        scope.launch {
+            settingsDataStore.saveEqualizer(enabled, presetId, preampDb, bandsDb)
+        }
+    }
+
+    fun applyEqualizerPreset(presetId: String) {
+        val preset = EqualizerPresets.byId(presetId) ?: return
+        updateEqualizer(
+            enabled = true,
+            presetId = preset.id,
+            preampDb = preset.preampDb,
+            bandsDb = preset.bandGainsDb
+        )
+    }
+
+    fun resetEqualizer() {
+        updateEqualizer(
+            enabled = latestSettings.eqEnabled,
+            presetId = EqualizerPresets.FLAT.id,
+            preampDb = 0f,
+            bandsDb = EqualizerPresets.FLAT.bandGainsDb
+        )
+    }
+
+    fun stopAndClear() {
+        currentLoadJob?.cancel()
+        prefetchJob?.cancel()
+        progressPollingJob?.cancel()
+        currentLoadJob = null
+        prefetchJob = null
+        progressPollingJob = null
+        orchestrator.stopAndClear()
+        _isPlaying.value = false
+        _isLoading.value = false
+        _errorMessage.value = null
+        _currentTrack.value = null
+        _queue.value = emptyList()
+        _currentIndex.value = 0
+        _isWaveMode.value = false
+        _activeWaveContext.value = YMWaveContext.MyWaveDefault
+        _activeWaveVibe.value = YMWaveVibePreset.DEFAULT_WAVE
+        _isShuffleEnabled.value = false
+        _isRemoteControlled.value = false
+        _remoteOwnerName.value = null
+        _remoteOutputInfo.value = null
+        remoteQueueWindowStart = 0
+        preparedHandoffTrackId = null
+        preparedHandoffMedia = null
+        unshuffledQueue = emptyList()
+        manuallyPinnedWaveCleanIds.clear()
+        continuationSource = QueueContinuationSource.None
+        _currentStreamInfo.value = null
+        _availableStreamInfos.value = emptyList()
+        _audioFormatBadge.value = null
+        _isCurrentOffline.value = false
+        invalidatePreload()
+        progressTracker.reset()
+    }
+
+    // MARK: - FlowSync Integration (Remote Mode & Handoff)
+
+    fun setRemoteControlled(remote: Boolean, ownerName: String? = null) {
+        if (remote) {
+            currentLoadJob?.cancel()
+            prefetchJob?.cancel()
+            progressPollingJob?.cancel()
+            currentLoadJob = null
+            prefetchJob = null
+            progressPollingJob = null
+            suppressNextSkipTelemetry = true
+            pendingWaveAdvance = false
+            pendingContinuationAdvance = false
+            preparedHandoffTrackId = null
+            preparedHandoffMedia = null
+            orchestrator.stopAndClear()
+            _isRemoteControlled.value = true
+            _remoteOwnerName.value = ownerName
+            ensureServiceStarted()
+        } else {
+            _isRemoteControlled.value = false
+            _remoteOwnerName.value = null
+            _remoteOutputInfo.value = null
+            remoteQueueWindowStart = 0
+        }
+    }
+
+    fun applyRemoteSnapshot(
+        snapshot: PlaybackStateSnapshot,
+        interpolatedPositionSec: Double,
+        preserveSeekPosition: Boolean = false,
+        remotePeerName: String? = null
+    ) {
+        if (!isRemoteControlled) return
+        _remoteOwnerName.value = remotePeerName ?: _remoteOwnerName.value
+        _remoteOutputInfo.value = snapshot.audioOutputInfo
+        _remoteVolume.value = snapshot.volume.coerceIn(0f, 1f)
+        _isRemoteVolumeFixed.value = snapshot.isVolumeFixed
+        _isPlaying.value = snapshot.isPlaying
+        _isLoading.value = snapshot.isBuffering
+        _repeatMode.value = snapshot.repeatMode.toFlowRepeatMode()
+        _isShuffleEnabled.value = snapshot.isShuffled
+
+        val rotor = snapshot.rotorState
+        if (rotor != null) {
+            _isWaveMode.value = rotor.isWaveActive
+            _activeWaveContext.value = rotor.context.toWaveContext()
+            _activeWaveVibe.value = YMWaveVibePreset.fromRawValue(rotor.vibe)
+        } else {
+            _isWaveMode.value = false
+        }
+
+        val remoteTrack = snapshot.currentTrack?.toYMTrack()
+        _currentTrack.value = remoteTrack
+        _isCurrentOffline.value = false
+
+        val window = snapshot.queueWindow
+        if (window != null) {
+            remoteQueueWindowStart = snapshot.queueWindowStart
+            _queue.value = window.map { it.toYMTrack() }
+            val localIdx = (snapshot.currentQueueIndex - snapshot.queueWindowStart)
+            _currentIndex.value = if (_queue.value.isEmpty()) 0 else localIdx.coerceIn(0, _queue.value.lastIndex)
+        } else if (remoteTrack != null) {
+            val matchedIdx = _queue.value.indexOfFirst { it.cleanTrackId == remoteTrack.cleanTrackId }
+            if (matchedIdx >= 0) {
+                _currentIndex.value = matchedIdx
+            } else {
+                remoteQueueWindowStart = snapshot.currentQueueIndex
+                _queue.value = listOf(remoteTrack)
+                _currentIndex.value = 0
+            }
+        }
+
+        val outInfo = snapshot.audioOutputInfo
+        _audioFormatBadge.value = PlayerAudioFormatBadge(
+            codec = outInfo.codecDisplay ?: "MAC",
+            bitrateKbps = 0,
+            isLossless = outInfo.codecDisplay?.contains("FLAC", ignoreCase = true) == true ||
+                outInfo.codecDisplay?.contains("ALAC", ignoreCase = true) == true ||
+                (outInfo.bitDepth ?: 0) >= 24,
+            isOffline = false,
+            isBitPerfectUsb = outInfo.isBitPerfect
+        )
+
+        val durSec = when {
+            snapshot.durationMs > 0L -> snapshot.durationMs / 1000.0
+            remoteTrack != null -> remoteTrack.durationSeconds
+            else -> 0.0
+        }
+        if (!preserveSeekPosition) {
+            progressTracker.update(interpolatedPositionSec, durSec)
+        }
+        sessionLikeStateObserver?.invoke(snapshot.currentTrack?.isLiked ?: false)
+    }
+
+    suspend fun prepareForHandoff(track: YMTrack, positionMs: Long): HandoffAbortReason? {
+        return try {
+            val resolved = resolveTrackMediaItem(
+                track = track,
+                specificVariant = null,
+                forceRefresh = false
+            )
+            preparedHandoffTrackId = track.cleanTrackId
+            preparedHandoffMedia = resolved
+            orchestrator.prepareHandoffItem(resolved.mediaItem, positionMs.coerceAtLeast(0L))
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            preparedHandoffTrackId = null
+            preparedHandoffMedia = null
+            val isNetworkFailure = t is java.io.IOException ||
+                t is java.net.UnknownHostException ||
+                t is java.net.ConnectException ||
+                t is java.net.SocketTimeoutException ||
+                t.cause is java.io.IOException
+            if (isNetworkFailure) HandoffAbortReason.OFFLINE_NO_NETWORK else HandoffAbortReason.STREAM_ERROR
+        }
+    }
+
+    suspend fun commitPreparedHandoff(
+        snapshot: PlaybackStateSnapshot,
+        exactPositionMs: Long,
+        shouldPlay: Boolean,
+        fadeInMs: Long = 150L
+    ) {
+        currentLoadJob?.cancel()
+        prefetchJob?.cancel()
+        progressPollingJob?.cancel()
+
+        _isRemoteControlled.value = false
+        _remoteOwnerName.value = null
+        _remoteOutputInfo.value = null
+        remoteQueueWindowStart = 0
+
+        val restoredQueue = snapshot.queueWindow
+            ?.takeIf { it.isNotEmpty() }
+            ?.map { it.toYMTrack() }
+            ?: listOfNotNull(snapshot.currentTrack?.toYMTrack())
+
+        val targetIndex = if (snapshot.queueWindow != null && restoredQueue.isNotEmpty()) {
+            (snapshot.currentQueueIndex - snapshot.queueWindowStart).coerceIn(0, restoredQueue.lastIndex)
+        } else {
+            0
+        }
+
+        val track = snapshot.currentTrack?.toYMTrack() ?: restoredQueue.getOrNull(targetIndex)
+        _queue.value = restoredQueue
+        _currentIndex.value = targetIndex
+        _currentTrack.value = track
+        _repeatMode.value = snapshot.repeatMode.toFlowRepeatMode()
+        _isShuffleEnabled.value = snapshot.isShuffled
+
+        val rotor = snapshot.rotorState
+        if (rotor != null) {
+            _isWaveMode.value = rotor.isWaveActive
+            _activeWaveContext.value = rotor.context.toWaveContext()
+            _activeWaveVibe.value = YMWaveVibePreset.fromRawValue(rotor.vibe)
+        } else {
+            _isWaveMode.value = false
+        }
+
+        queueVersion++
+        suppressNextSkipTelemetry = true
+        hasReportedStartForCurrentTrack = true
+        retryCount = 0
+        accumulatedPlayedSec = 0.0
+        lastObservedTimeSec = exactPositionMs.coerceAtLeast(0L) / 1000.0
+        if (shouldPlay) {
+            lastPlayActionAtMs = System.currentTimeMillis()
+        }
+
+        val durSec = (snapshot.durationMs.takeIf { it > 0L } ?: (track?.durationMs?.toLong() ?: 0L)) / 1000.0
+        progressTracker.update(lastObservedTimeSec, durSec)
+        sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+
+        if (track == null) {
+            _isPlaying.value = false
+            _isLoading.value = false
+            return
+        }
+
+        val prepared = preparedHandoffMedia?.takeIf { preparedHandoffTrackId == track.cleanTrackId }
+        preparedHandoffTrackId = null
+        preparedHandoffMedia = null
+
+        val resolved = prepared ?: runCatching {
+            resolveTrackMediaItem(track, specificVariant = null, forceRefresh = false)
+        }.getOrElse { err ->
+            _isPlaying.value = false
+            _isLoading.value = false
+            _errorMessage.value = "Не удалось продолжить трек после передачи: ${err.message}"
+            return
+        }
+
+        _isCurrentOffline.value = resolved.isOffline
+        _currentStreamInfo.value = resolved.downloadInfo
+        _availableStreamInfos.value = resolved.allInfos
+        _audioFormatBadge.value = PlayerAudioFormatBadge(
+            codec = resolved.downloadInfo?.displayCodec ?: "OFFLINE",
+            bitrateKbps = resolved.downloadInfo?.bitrateInKbps ?: 0,
+            isLossless = resolved.downloadInfo?.isLossless ?: false,
+            isOffline = resolved.isOffline,
+            isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
+        )
+
+        if (shouldPlay) {
+            ensureServiceStarted()
+        }
+        orchestrator.loadAndFadeInForHandoff(
+            mediaItem = resolved.mediaItem,
+            seekPositionMs = exactPositionMs.coerceAtLeast(0L),
+            autoPlay = shouldPlay,
+            fadeInMs = fadeInMs
+        )
+        _isPlaying.value = shouldPlay
+        _isLoading.value = false
+        if (shouldPlay) {
+            ensureProgressPolling()
+        }
+        if (_isWaveMode.value && (_queue.value.size - 1 - targetIndex) <= 2) {
+            waveDelegate?.onQueueNeedsMoreTracks()
+        } else {
+            maybePrefetchContinuation()
+        }
+    }
+
+    suspend fun fadeOutAndPauseForHandoff(durationMs: Long = 150L) {
+        currentLoadJob?.cancel()
+        prefetchJob?.cancel()
+        progressPollingJob?.cancel()
+        orchestrator.fadeOutAndPauseForHandoff(durationMs)
+        _isPlaying.value = false
+        _isLoading.value = false
+    }
+
+    fun discardPreparedHandoff() {
+        preparedHandoffTrackId = null
+        preparedHandoffMedia = null
+        orchestrator.discardPreparedHandoff()
+    }
+
+    fun localPositionMs(): Long {
+        if (isRemoteControlled) {
+            return (progressTracker.progress.value.currentTimeSec * 1000.0).toLong().coerceAtLeast(0L)
+        }
+        return orchestrator.currentPositionMs().coerceAtLeast(0L)
+    }
+
+    fun localDurationMs(): Long {
+        val fromOrch = if (!isRemoteControlled) orchestrator.durationMs() else 0L
+        if (fromOrch > 0L) return fromOrch
+        val fromTracker = (progressTracker.progress.value.durationSec * 1000.0).toLong()
+        if (fromTracker > 0L) return fromTracker
+        return (_currentTrack.value?.durationMs ?: 0).coerceAtLeast(0).toLong()
+    }
+
+    fun buildAudioOutputInfoDTO(): AudioOutputInfoDTO {
+        if (isRemoteControlled) {
+            return _remoteOutputInfo.value ?: AudioOutputInfoDTO.DEFAULT_BUILT_IN
+        }
+        val preferred = audioDeviceManager.resolvePreferredDeviceInfo()
+        val devUi = preferred?.let { info ->
+            audioDeviceManager.availableDevices.value.firstOrNull { it.id == info.id }
+        } ?: audioDeviceManager.availableDevices.value.firstOrNull { it.isUsb }
+        val bp = audioDeviceManager.bitPerfectStatus.value
+        val badge = _audioFormatBadge.value
+        val transport = AudioTransportKindDTO.fromAudioDeviceKind(devUi?.kind)
+        val deviceName = devUi?.name ?: "Android Audio"
+        val codecDisplay = badge?.let {
+            if (it.bitrateKbps > 0) "${it.codec} ${it.bitrateKbps} kbps" else it.codec
+        }
+        return AudioOutputInfoDTO(
+            deviceName = deviceName,
+            transport = transport,
+            codecDisplay = codecDisplay,
+            sampleRateHz = bp.activeSampleRateHz,
+            bitDepth = if (badge?.isLossless == true) 24 else 16,
+            isBitPerfect = bp.isBitPerfectActive
+        )
+    }
+
+    fun buildPlaybackSnapshot(
+        ownerId: String,
+        likedTrackIds: Set<String>,
+        rotorState: RotorSyncDTO?,
+        includeQueueWindow: Boolean
+    ): PlaybackStateSnapshot {
+        val track = _currentTrack.value
+        val trackDto = track?.let {
+            SyncTrackDTO.fromTrack(
+                track = it,
+                hasLyrics = it.hasLyrics,
+                isLiked = likedTrackIds.contains(it.cleanTrackId) || likedTrackIds.contains(it.id)
+            )
+        }
+        val slice = FlowSyncQueueWindow.slice(
+            queue = _queue.value,
+            currentIndex = _currentIndex.value,
+            includeWindow = includeQueueWindow,
+            likedTrackIds = likedTrackIds
+        )
+        val playing = _isPlaying.value
+        return PlaybackStateSnapshot(
+            activeOwnerId = ownerId,
+            isPlaying = playing,
+            isBuffering = _isLoading.value,
+            positionMs = localPositionMs(),
+            durationMs = localDurationMs(),
+            playbackRate = if (playing) 1.0 else 0.0,
+            volume = if (isRemoteControlled) _remoteVolume.value else orchestrator.getVolume(),
+            isVolumeFixed = if (isRemoteControlled) _isRemoteVolumeFixed.value else audioDeviceManager.bitPerfectStatus.value.isFixedVolumeActive,
+            repeatMode = FlowSyncRepeatMode.fromFlowRepeatMode(_repeatMode.value),
+            isShuffled = _isShuffleEnabled.value,
+            lastPlayActionAtMs = lastPlayActionAtMs,
+            audioOutputInfo = buildAudioOutputInfoDTO(),
+            currentTrack = trackDto,
+            queueVersion = queueVersion,
+            currentQueueIndex = slice.currentQueueIndex,
+            totalQueueCount = slice.totalQueueCount,
+            queueWindowStart = slice.queueWindowStart,
+            queueWindow = slice.queueWindow,
+            rotorState = rotorState
+        )
+    }
+
+    override suspend fun onSessionSignOut() {
+        stopAndClear()
+    }
+
+    private fun loadAndStartTrack(
+        track: YMTrack,
+        seekPositionMs: Long?,
+        forceRefresh: Boolean,
+        autoPlay: Boolean,
+        specificVariant: YMDownloadInfo? = null
+    ) {
+        currentLoadJob?.cancel()
+        _isLoading.value = true
+        _errorMessage.value = null
+
+        val requestTrackId = track.id
+        currentLoadJob = scope.launch {
+            try {
+                val resolved = resolveTrackMediaItem(
+                    track = track,
+                    specificVariant = specificVariant,
+                    forceRefresh = forceRefresh
+                )
+                if (_currentTrack.value?.id != requestTrackId) return@launch
+
+                _isCurrentOffline.value = resolved.isOffline
+                _currentStreamInfo.value = resolved.downloadInfo
+                _availableStreamInfos.value = resolved.allInfos
+                _audioFormatBadge.value = PlayerAudioFormatBadge(
+                    codec = resolved.downloadInfo?.displayCodec ?: "OFFLINE",
+                    bitrateKbps = resolved.downloadInfo?.bitrateInKbps ?: 0,
+                    isLossless = resolved.downloadInfo?.isLossless ?: false,
+                    isOffline = resolved.isOffline,
+                    isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
+                )
+                audioDeviceManager.updateTrackSampleRate(
+                    if (resolved.downloadInfo?.isLossless == true) 44_100 else 44_100
+                )
+
+                orchestrator.loadAndPlay(resolved.mediaItem, seekPositionMs, autoPlay)
+                if (autoPlay) {
+                    ensureServiceStarted()
+                }
+                _isLoading.value = false
+                if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
+                    hasReportedStartForCurrentTrack = true
+                    waveDelegate?.onTrackStarted(track)
+                }
+                ensureProgressPolling()
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (_currentTrack.value?.id != requestTrackId) return@launch
+                _isLoading.value = false
+                _isPlaying.value = false
+                _errorMessage.value = when (t) {
+                    is YMAPIException.Unauthorized -> "Сессия истекла. Войдите снова."
+                    else -> "Не удалось воспроизвести трек: ${t.message ?: t::class.java.simpleName}"
+                }
+            }
+        }
+    }
+
+    private data class ResolvedTrackMedia(
+        val mediaItem: MediaItem,
+        val downloadInfo: YMDownloadInfo?,
+        val allInfos: List<YMDownloadInfo>,
+        val isOffline: Boolean
+    )
+
+    private suspend fun resolveTrackMediaItem(
+        track: YMTrack,
+        specificVariant: YMDownloadInfo?,
+        forceRefresh: Boolean
+    ): ResolvedTrackMedia {
+        val cleanId = track.cleanTrackId
+        val offline = if (specificVariant == null) {
+            libraryDelegate?.resolveOfflineAudio(cleanId)
+        } else {
+            null
+        }
+        if (offline != null) {
+            val offlineUri = OfflineEncryptedDataSource.buildUri(cleanId, offline.file)
+            val info = YMDownloadInfo(
+                codec = offline.codec,
+                bitrateInKbps = offline.bitrateInKbps,
+                downloadInfoUrl = offlineUri.toString(),
+                direct = true,
+                lossless = offline.isLossless
+            )
+            return ResolvedTrackMedia(
+                mediaItem = buildMediaItem(track, offlineUri),
+                downloadInfo = info,
+                allInfos = emptyList(),
+                isOffline = true
+            )
+        }
+
+        val stream = networkClient.resolveAudioStream(
+            trackId = track.id,
+            preset = latestSettings.audioQualityPreset,
+            codecPreference = latestSettings.audioCodecPreference,
+            specificInfo = specificVariant,
+            forceRefresh = forceRefresh
+        )
+        return ResolvedTrackMedia(
+            mediaItem = buildMediaItem(track, Uri.parse(stream.url)),
+            downloadInfo = stream.downloadInfo,
+            allInfos = stream.allAvailableInfos,
+            isOffline = false
+        )
+    }
+
+    private fun buildMediaItem(track: YMTrack, uri: Uri): MediaItem {
+        val artworkUri = track.coverUrl(YMCoverSize.ARTWORK)?.let { Uri.parse(it) }
+        val meta = MediaMetadata.Builder()
+            .setTitle(track.displayTitle)
+            .setArtist(track.artistsString)
+            .setAlbumTitle(track.primaryAlbumTitle)
+            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(track.cleanTrackId)
+            .setUri(uri)
+            .setMediaMetadata(meta)
+            .build()
+    }
+
+    private fun handleTrackNaturalEnd() {
+        if (isRemoteControlled) return
+        val finished = _currentTrack.value ?: return
+        val totalDur = progressTracker.progress.value.durationSec
+        val played = maxOf(accumulatedPlayedSec, totalDur)
+        waveDelegate?.onTrackFinished(finished, played)
+        if (_isWaveMode.value) {
+            waveDelegate?.onWaveTrackOutcome(finished, YMWaveTrackOutcome.Finished(played))
+        }
+
+        if (_repeatMode.value == FlowRepeatMode.ONE) {
+            suppressNextSkipTelemetry = true
+            playTrack(_currentIndex.value)
+            return
+        }
+
+        val list = _queue.value
+        val nextIdx = _currentIndex.value + 1
+        when {
+            nextIdx < list.size -> {
+                suppressNextSkipTelemetry = true
+                playTrack(nextIdx)
+            }
+            _isWaveMode.value -> {
+                pendingWaveAdvance = true
+                _isPlaying.value = false
+                waveDelegate?.onQueueNeedsMoreTracks()
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+            }
+            _repeatMode.value == FlowRepeatMode.ALL && list.isNotEmpty() -> {
+                suppressNextSkipTelemetry = true
+                playTrack(0)
+            }
+            continuationSource != QueueContinuationSource.None -> {
+                pendingContinuationAdvance = true
+                _isPlaying.value = false
+                maybePrefetchContinuation()
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+            }
+            else -> {
+                _isPlaying.value = false
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+            }
+        }
+    }
+
+    private fun handlePlayerError(exception: PlaybackException) {
+        val current = _currentTrack.value ?: return
+        val cause = exception.cause
+        val isHttpAuthError = cause is HttpDataSource.InvalidResponseCodeException &&
+            (cause.responseCode == 401 || cause.responseCode == 403 || cause.responseCode == 410)
+
+        if (!_isCurrentOffline.value && retryCount < MAX_STREAM_RETRIES && (isHttpAuthError || retryCount == 0)) {
+            retryCount++
+            val resumeMs = orchestrator.currentPositionMs()
+            loadAndStartTrack(
+                track = current,
+                seekPositionMs = resumeMs,
+                forceRefresh = true,
+                autoPlay = true
+            )
+            return
+        }
+
+        _isLoading.value = false
+        _isPlaying.value = false
+        _errorMessage.value = "Ошибка потока: ${exception.message ?: exception.errorCodeName}"
+    }
+
+    private fun ensureProgressPolling() {
+        if (progressPollingJob?.isActive == true) return
+        progressPollingJob = scope.launch {
+            while (isActive) {
+                val track = _currentTrack.value
+                val playing = orchestrator.isPlaying() || orchestrator.isCrossfading
+                if (track != null) {
+                    val posSec = orchestrator.currentPositionMs() / 1000.0
+                    val durSec = (orchestrator.durationMs() / 1000.0)
+                        .takeIf { it > 0.0 }
+                        ?: track.durationSeconds
+                    val bufSec = orchestrator.bufferedPositionMs() / 1000.0
+                    progressTracker.update(posSec, durSec, bufSec)
+
+                    if (playing && posSec > lastObservedTimeSec) {
+                        val delta = posSec - lastObservedTimeSec
+                        if (delta in 0.0..2.0) {
+                            accumulatedPlayedSec += delta
+                        }
+                    }
+                    lastObservedTimeSec = posSec
+
+                    if (playing && durSec > 0.0) {
+                        val remaining = (durSec - posSec).coerceAtLeast(0.0)
+                        maybePrefetchOrCrossfadeNext(remaining, durSec)
+                    }
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun maybePrefetchOrCrossfadeNext(remainingSec: Double, durationSec: Double) {
+        if (_repeatMode.value == FlowRepeatMode.ONE) return
+        val list = _queue.value
+        val nextIdx = _currentIndex.value + 1
+        val nextTrack = when {
+            nextIdx < list.size -> list[nextIdx]
+            _repeatMode.value == FlowRepeatMode.ALL && list.isNotEmpty() -> list[0]
+            else -> null
+        } ?: return
+
+        val crossfadeSec = latestSettings.crossfadeDurationSec
+        val bitPerfectActive = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
+            latestSettings.usbBitPerfectEnabled
+        val crossfadeAllowed = crossfadeSec > 0.1 &&
+            !bitPerfectActive &&
+            durationSec >= crossfadeSec * 2.0
+
+        val prefetchThreshold = maxOf(crossfadeSec + 4.0, 14.0)
+        if (remainingSec <= prefetchThreshold && nextPreloadedCleanId != nextTrack.cleanTrackId && prefetchJob?.isActive != true) {
+            prefetchJob = scope.launch {
+                runCatching {
+                    val resolved = resolveTrackMediaItem(nextTrack, specificVariant = null, forceRefresh = false)
+                    nextPreloadedItem = resolved.mediaItem
+                    nextPreloadedCleanId = nextTrack.cleanTrackId
+                    nextPreloadedInfo = resolved.downloadInfo
+                    nextPreloadedAllInfos = resolved.allInfos
+                    nextPreloadedOffline = resolved.isOffline
+                    orchestrator.prepareNextItem(resolved.mediaItem)
+                }
+            }
+        }
+
+        if (crossfadeAllowed && !orchestrator.isCrossfading && remainingSec <= crossfadeSec && remainingSec >= 0.25) {
+            val preloaded = nextPreloadedItem
+            if (preloaded != null && nextPreloadedCleanId == nextTrack.cleanTrackId) {
+                val prev = _currentTrack.value
+                if (prev != null) {
+                    waveDelegate?.onTrackFinished(prev, accumulatedPlayedSec)
+                    if (_isWaveMode.value) {
+                        waveDelegate?.onWaveTrackOutcome(prev, YMWaveTrackOutcome.Finished(accumulatedPlayedSec))
+                    }
+                }
+                orchestrator.startEqualPowerCrossfade(preloaded, crossfadeSec)
+            }
+        }
+    }
+
+    private fun commitCrossfadeToNextTrack(incomingMediaId: String) {
+        val list = _queue.value
+        val nextIdx = when {
+            _currentIndex.value + 1 < list.size -> _currentIndex.value + 1
+            _repeatMode.value == FlowRepeatMode.ALL && list.isNotEmpty() -> 0
+            else -> return
+        }
+        val incomingTrack = list[nextIdx]
+        if (incomingTrack.cleanTrackId != incomingMediaId) return
+
+        _currentIndex.value = nextIdx
+        manuallyPinnedWaveCleanIds.remove(incomingTrack.cleanTrackId)
+        _currentTrack.value = incomingTrack
+        _isCurrentOffline.value = nextPreloadedOffline
+        _currentStreamInfo.value = nextPreloadedInfo
+        _availableStreamInfos.value = nextPreloadedAllInfos
+        _audioFormatBadge.value = PlayerAudioFormatBadge(
+            codec = nextPreloadedInfo?.displayCodec ?: "OFFLINE",
+            bitrateKbps = nextPreloadedInfo?.bitrateInKbps ?: 0,
+            isLossless = nextPreloadedInfo?.isLossless ?: false,
+            isOffline = nextPreloadedOffline,
+            isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
+        )
+
+        invalidatePreload()
+        retryCount = 0
+        accumulatedPlayedSec = 0.0
+        lastObservedTimeSec = 0.0
+        sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+        waveDelegate?.onTrackStarted(incomingTrack)
+
+        if (_isWaveMode.value && (list.size - nextIdx) <= 2) {
+            waveDelegate?.onQueueNeedsMoreTracks()
+        } else {
+            maybePrefetchContinuation()
+        }
+    }
+
+    private fun maybePrefetchContinuation() {
+        if (isRemoteControlled) return
+        val src = continuationSource
+        if (src == QueueContinuationSource.None || isContinuationFetching) return
+        val list = _queue.value
+        if (list.size - _currentIndex.value > 5) return
+        val delegate = libraryDelegate ?: return
+
+        isContinuationFetching = true
+        val excluding = list.map { it.cleanTrackId }.toSet()
+        scope.launch {
+            try {
+                val (moreTracks, nextSrc) = delegate.fetchNextContinuationBatch(src, excluding)
+                continuationSource = nextSrc ?: QueueContinuationSource.None
+                if (moreTracks.isNotEmpty()) {
+                    val existing = _queue.value.mapTo(HashSet()) { it.cleanTrackId }
+                    val uniqueNew = moreTracks.filter { existing.add(it.cleanTrackId) }
+                    if (uniqueNew.isNotEmpty()) {
+                        _queue.value = _queue.value + uniqueNew
+                        if (_isShuffleEnabled.value) {
+                            unshuffledQueue = unshuffledQueue + uniqueNew
+                        }
+                    }
+                }
+                val advance = pendingContinuationAdvance
+                pendingContinuationAdvance = false
+                if (advance && _currentIndex.value + 1 < _queue.value.size) {
+                    playTrack(_currentIndex.value + 1)
+                }
+            } finally {
+                isContinuationFetching = false
+            }
+        }
+    }
+
+    private fun invalidatePreload() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        nextPreloadedItem = null
+        nextPreloadedCleanId = null
+        nextPreloadedInfo = null
+        nextPreloadedAllInfos = emptyList()
+        nextPreloadedOffline = false
+        orchestrator.clearPreloadedNext()
+    }
+
+    fun setPlaybackServiceActive(active: Boolean) {
+        hasStartedService = active
+    }
+
+    private fun ensureServiceStarted() {
+        if (hasStartedService) return
+        val intent = Intent(context, FlowPlaybackService::class.java)
+        runCatching {
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                ContextCompat.startForegroundService(context, intent)
+            }
+            hasStartedService = true
+        }
+    }
+
+    companion object {
+        private const val MAX_STREAM_RETRIES = 2
+    }
+}

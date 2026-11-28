@@ -1,0 +1,44 @@
+# Gradle & Kotlin
+.gradle/
+build/
+**/build/
+.kotlin/
+*.hprof
+
+# Local configuration & secrets
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+google-services.json
+.env
+.env.*
+
+# Build artifacts
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.navigation/
+.cxx/
+.externalNativeBuild/
+
+# macOS & OS files
+.DS_Store
+**/.DS_Store
+Thumbs.db
+
+# Logs & temporary / tooling files
+*.log
+repomix-ui.xml
+.agent/

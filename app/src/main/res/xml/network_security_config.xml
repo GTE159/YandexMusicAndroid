@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- FlowSync v1 uses local LAN WebSocket (ws://<mac-lan-ip>:<ephemeral-port>).
+         FlowSyncClient strictly restricts cleartext WebSocket connections to local/LAN endpoints. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

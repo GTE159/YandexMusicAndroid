@@ -1,0 +1,73 @@
+# flow~ (Android)
+
+Нативный Android-клиент Яндекс Музыки, написанный на **Kotlin**, **Jetpack Compose** и **AndroidX Media3**. Порт нативного macOS-клиента `YandexMusicMac` (`flow~`) в сдержанном техно-минималистичном стиле.
+
+> [!NOTE]
+> Это неофициальный клиент для личного и образовательного использования. Проект не аффилирован с ООО «Яндекс» и сервисом Яндекс Музыка.
+
+---
+
+## Основные возможности
+
+- **Моя волна (Rotor API):** интерактивный поток рекомендаций, пресеты настроения, сохранённые волны (`SavedWavePreset` с изоляцией по `ownerUid`), отслеживание дрейфа вкуса и диагностика Rotor API.
+- **Аудиодвижок (AndroidX Media3):**
+  - Собственный 10-полосный **Biquad IIR эквалайзер** (`TenBandEqAudioProcessor`) без использования системного `android.media.audiofx.Equalizer`.
+  - Плавный кроссфейд между треками (`CrossfadeOrchestrator`).
+  - Поддержка вывода на внешние USB DAC / Hi-Res (включая Bit-Perfect режим на Android 14+ / API 34+).
+- **Офлайн-режим (`.ymo`):** фоновая загрузка треков через `WorkManager` с контролем дисковой квоты и поблочным шифрованием **AES-256-GCM** (мастер-ключи в Android Keystore).
+- **Медиатека и каталог:** «Любимое» (ленивая подгрузка батчами), плейлисты с CRUD и быстрым созданием, поиск, чарты, страницы артистов и альбомов, бейджи ИИ-кредитов.
+- **Полноэкранный плеер:** обложка, синхронизированный текст (LRC-караоке), настройка волны, очередь воспроизведения и эквалайзер.
+- **Авторизация:** OAuth Device Flow, браузерный вход через Chrome Custom Tabs и ручной ввод токена с хранением в `SecureVault` (Android Keystore `AES/GCM/NoPadding`).
+- **Темы:** монохромная тёмная палитра по умолчанию и переключаемые цветовые темы.
+
+---
+
+## Стек и требования
+
+- **Язык:** Kotlin 2.1+ (`Coroutines`, `Flow`, `kotlinx.serialization`)
+- **Android SDK:** `minSdk = 26`, `compileSdk = 35`, `targetSdk = 35`
+- **UI:** Jetpack Compose (Material 3), Navigation Compose (type-safe маршруты), Coil 3
+- **DI:** Hilt (KSP)
+- **Сеть:** OkHttp 4 + Retrofit 2
+- **Хранение:** Room (KSP), Preferences DataStore, Android Keystore
+- **Фон и медиа:** AndroidX Media3 (`ExoPlayer`, `MediaSessionService`), WorkManager
+
+---
+
+## Структура проекта
+
+```text
+app/src/main/java/com/flow/yandexmusic/
+├── audio/          # MediaSessionService, кроссфейд, 10-полосный DSP, USB DAC, DataSource для .ymo
+├── data/           # Auth, Retrofit/OkHttp API, Rotor, офлайн-загрузки, репозитории, Room/DataStore/Keystore
+├── di/             # Hilt-модули
+├── domain/         # Модели данных и криптография (URL signer, AES-256-GCM .ymo)
+├── sync/           # Координация синхронизации состояния
+└── ui/             # Экраны Compose, темы, навигация, компоненты плеера
+```
+
+---
+
+## Сборка и тестирование
+
+1. Укажите путь к Android SDK в файле `local.properties` (не коммитится в репозиторий):
+   ```properties
+   sdk.dir=/path/to/Android/sdk
+   ```
+2. Соберите debug APK и запустите тесты:
+   ```bash
+   ./gradlew assembleDebug
+   ./gradlew testDebugUnitTest
+   ./gradlew lintDebug
+   ```
+
+---
+
+## Безопасность
+
+- Все пользовательские токены и ключи шифрования хранятся локально в Android Keystore (`SecureVault`).
+- Локальные пути SDK, ключи подписи (`*.jks`, `*.keystore`), собранные `*.apk` / `*.aab` и кэши IDE/Gradle исключены через `.gitignore`.
+
+## Лицензия
+
+Проект распространяется под лицензией [MIT](LICENSE).

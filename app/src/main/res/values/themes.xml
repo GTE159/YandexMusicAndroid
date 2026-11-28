@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Flow" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/flow_launch_bg</item>
+    </style>
+    <color name="flow_launch_bg">#141519</color>
+</resources>
