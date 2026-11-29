@@ -18,13 +18,17 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.flow.yandexmusic.audio.datasource.OfflineEncryptedDataSource
 import com.flow.yandexmusic.audio.dsp.EqualizerParameterBridge
 import com.flow.yandexmusic.audio.dsp.TenBandEqAudioProcessor
@@ -40,6 +44,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.PI
@@ -95,8 +100,18 @@ class CrossfadeOrchestrator @Inject constructor(
     private var suppressNoisyUntilElapsedMs: Long = 0L
     private var handoffStandbyTargetVolume: Float = 1f
 
+    private val audioOkHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .cache(null)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val compositeDataSourceFactory: DataSource.Factory by lazy {
-        val okHttpFactory = OkHttpDataSource.Factory(okHttpClient)
+        val okHttpFactory = OkHttpDataSource.Factory(audioOkHttpClient)
         val offlineFactory = OfflineEncryptedDataSource.Factory(secureVault) { cleanId ->
             File(File(context.filesDir, "offline_cache/audio"), "$cleanId.ymo")
         }
@@ -233,6 +248,43 @@ class CrossfadeOrchestrator @Inject constructor(
         standby.volume = 0f
         standby.setMediaItem(mediaItem)
         standby.prepare()
+    }
+
+    /**
+     * Promotes an already-prepared standby player to active immediately (e.g. on natural track end
+     * while the screen is off), avoiding a fresh network resolution round-trip during Doze.
+     */
+    fun promotePreparedNext(expectedMediaId: String, autoPlay: Boolean = true): Boolean {
+        ensureInitialized()
+        if (isCrossfading) return false
+        if (preloadedForTrackId != expectedMediaId) return false
+        val incoming = standbyPlayer()
+        if (incoming.mediaItemCount == 0 ||
+            incoming.playbackState == Player.STATE_IDLE ||
+            incoming.playerError != null
+        ) {
+            return false
+        }
+
+        val outgoing = activePlayer()
+        preloadedMediaItem = null
+        preloadedForTrackId = null
+
+        activeIsA = !activeIsA
+        activeMediaItemId = expectedMediaId
+
+        incoming.volume = userVolume
+        if (autoPlay && requestAudioFocus()) {
+            registerNoisyReceiver()
+            incoming.play()
+        }
+        sessionPlayerSwapCallback?.invoke(incoming)
+
+        outgoing.pause()
+        outgoing.stop()
+        outgoing.clearMediaItems()
+        outgoing.volume = userVolume
+        return true
     }
 
     fun clearPreloadedNext() {
@@ -553,7 +605,7 @@ class CrossfadeOrchestrator @Inject constructor(
                 enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(true)
+                    .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(TenBandEqAudioProcessor(equalizerBridge)))
                     .build()
@@ -565,10 +617,39 @@ class CrossfadeOrchestrator @Inject constructor(
             .setUsage(C.USAGE_MEDIA)
             .build()
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 90_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
+            )
+            .setBackBuffer(/* backBufferDurationMs = */ 5_000, /* retainBackBufferFromKeyframe = */ false)
+            .build()
+
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
+            override fun getMinimumLoadableRetryCount(dataType: Int): Int = 6
+
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val invalidResponse = generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()
+                if (invalidResponse != null && invalidResponse.responseCode in setOf(401, 403, 404, 410)) {
+                    return C.TIME_UNSET
+                }
+                return (loadErrorInfo.errorCount * 750L).coerceAtMost(4_000L)
+            }
+        }
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(compositeDataSourceFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+
         val exo = ExoPlayer.Builder(context, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(compositeDataSourceFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ false)
             .setHandleAudioBecomingNoisy(false)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         exo.addListener(object : Player.Listener {

@@ -465,12 +465,19 @@ fun FlowSyncDeviceSwitcherSheet(
                         )
                     }
                     if (!isRemoteVolumeFixed) {
+                        var isDraggingVol by remember { mutableStateOf(false) }
                         var sliderPos by remember(remoteVolume) { mutableFloatStateOf(remoteVolume) }
+                        val displaySlider = if (isDraggingVol) sliderPos else remoteVolume
                         Slider(
-                            value = sliderPos,
+                            value = displaySlider.coerceIn(0f, 1f),
                             onValueChange = {
+                                isDraggingVol = true
                                 sliderPos = it
                                 playbackController.setVolumeNormalized(it)
+                            },
+                            onValueChangeFinished = {
+                                isDraggingVol = false
+                                playbackController.setVolumeNormalized(sliderPos)
                             },
                             valueRange = 0f..1f,
                             colors = SliderDefaults.colors(

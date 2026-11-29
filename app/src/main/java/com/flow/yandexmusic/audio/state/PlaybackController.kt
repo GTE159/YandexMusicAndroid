@@ -3,6 +3,7 @@ package com.flow.yandexmusic.audio.state
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -197,24 +198,36 @@ class PlaybackController @Inject constructor(
     private var nextPreloadedOffline: Boolean = false
 
     private var retryCount: Int = 0
+    private var playedSinceRetrySec: Double = 0.0
     private var suppressNextSkipTelemetry: Boolean = false
     private var accumulatedPlayedSec: Double = 0.0
     private var lastObservedTimeSec: Double = 0.0
     private var hasReportedStartForCurrentTrack: Boolean = false
     private var hasStartedService: Boolean = false
+    private var transitionWakeLock: PowerManager.WakeLock? = null
 
     init {
         scope.launch {
             settingsDataStore.settingsFlow.collect { newSettings ->
                 val prev = latestSettings
                 latestSettings = newSettings
-                equalizerBridge.update(
-                    isEnabled = newSettings.eqEnabled,
-                    preampDb = newSettings.eqPreampDb,
-                    bandGainsDb = newSettings.eqBandsDb,
-                    isBypassedForBitPerfect = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
-                        newSettings.usbBitPerfectEnabled
-                )
+                val eqLockedRecently = (System.currentTimeMillis() - eqMutationTimestampMs) < 1_000L
+                if (!eqLockedRecently) {
+                    equalizerBridge.update(
+                        isEnabled = newSettings.eqEnabled,
+                        preampDb = newSettings.eqPreampDb,
+                        bandGainsDb = newSettings.eqBandsDb,
+                        isBypassedForBitPerfect = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
+                            newSettings.usbBitPerfectEnabled
+                    )
+                } else {
+                    latestSettings = newSettings.copy(
+                        eqEnabled = latestSettings.eqEnabled,
+                        eqPresetId = latestSettings.eqPresetId,
+                        eqPreampDb = latestSettings.eqPreampDb,
+                        eqBandsDb = latestSettings.eqBandsDb
+                    )
+                }
                 audioDeviceManager.configurePolicy(
                     preferredDeviceId = newSettings.preferredAudioDeviceId,
                     bitPerfectEnabled = newSettings.usbBitPerfectEnabled,
@@ -341,16 +354,19 @@ class PlaybackController @Inject constructor(
                     )
                 )
             } else {
-                val windowSlice = playable.take(200).map { track ->
+                val windowStart = (clamped - 25).coerceAtLeast(0)
+                val windowEnd = (windowStart + 200).coerceAtMost(playable.size)
+                val windowSlice = playable.subList(windowStart, windowEnd).map { track ->
                     SyncTrackDTO.fromTrack(
                         track = track,
                         isLiked = libraryDelegate?.isLiked(track.id) ?: false
                     )
                 }
+                val relativeStart = (clamped - windowStart).coerceIn(0, windowSlice.lastIndex)
                 remoteCommandDelegate?.onRemoteCommand(
                     CommandPayload.playTrackContext(
                         tracks = windowSlice,
-                        startIndex = clamped.coerceIn(0, windowSlice.lastIndex),
+                        startIndex = relativeStart,
                         sourceTitle = if (waveContext != YMWaveContext.MyWaveDefault) waveContext.title else null
                     )
                 )
@@ -451,7 +467,19 @@ class PlaybackController @Inject constructor(
     }
 
     fun removeFromQueue(index: Int) {
-        if (isRemoteControlled) return
+        if (isRemoteControlled) {
+            val list = _queue.value
+            if (index !in list.indices || index == _currentIndex.value) return
+            remoteCommandDelegate?.onRemoteCommand(
+                CommandPayload.removeQueueIndex(remoteQueueWindowStart + index)
+            )
+            val mutable = list.toMutableList().apply { removeAt(index) }
+            if (index < _currentIndex.value) {
+                _currentIndex.value = (_currentIndex.value - 1).coerceAtLeast(0)
+            }
+            _queue.value = mutable
+            return
+        }
         val list = _queue.value
         if (index !in list.indices || index == _currentIndex.value) return
         val mutable = list.toMutableList().apply { removeAt(index) }
@@ -467,7 +495,27 @@ class PlaybackController @Inject constructor(
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
-        if (isRemoteControlled) return
+        if (isRemoteControlled) {
+            val mutable = _queue.value.toMutableList()
+            if (fromIndex !in mutable.indices || toIndex !in mutable.indices || fromIndex == toIndex) return
+            remoteCommandDelegate?.onRemoteCommand(
+                CommandPayload.moveQueueItem(
+                    fromIndex = remoteQueueWindowStart + fromIndex,
+                    toIndex = remoteQueueWindowStart + toIndex
+                )
+            )
+            val item = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, item)
+            val cur = _currentIndex.value
+            _currentIndex.value = when {
+                cur == fromIndex -> toIndex
+                fromIndex < cur && toIndex >= cur -> cur - 1
+                fromIndex > cur && toIndex <= cur -> cur + 1
+                else -> cur
+            }
+            _queue.value = mutable
+            return
+        }
         val mutable = _queue.value.toMutableList()
         if (fromIndex !in mutable.indices || toIndex !in mutable.indices || fromIndex == toIndex) return
         val item = mutable.removeAt(fromIndex)
@@ -576,8 +624,12 @@ class PlaybackController @Inject constructor(
         _currentIndex.value = index
         manuallyPinnedWaveCleanIds.remove(nextTrack.cleanTrackId)
         _currentTrack.value = nextTrack
-        invalidatePreload()
+        val matchesPreloaded = nextPreloadedCleanId == nextTrack.cleanTrackId && nextPreloadedItem != null
+        if (!matchesPreloaded) {
+            invalidatePreload()
+        }
         retryCount = 0
+        playedSinceRetrySec = 0.0
         accumulatedPlayedSec = 0.0
         lastObservedTimeSec = 0.0
         hasReportedStartForCurrentTrack = false
@@ -782,22 +834,49 @@ class PlaybackController @Inject constructor(
         loadAndStartTrack(track = track, seekPositionMs = posMs, forceRefresh = forceRefresh, autoPlay = autoPlay)
     }
 
+    private var eqMutationTimestampMs: Long = 0L
+
     fun updateEqualizer(
         enabled: Boolean,
         presetId: String,
         preampDb: Float,
         bandsDb: List<Float>
     ) {
+        val normalizedBands = List(EqualizerPresets.BAND_COUNT) { idx ->
+            (bandsDb.getOrNull(idx) ?: 0f).coerceIn(-12f, 12f)
+        }
+        val safePreamp = preampDb.coerceIn(-12f, 12f)
+        eqMutationTimestampMs = System.currentTimeMillis()
+        latestSettings = latestSettings.copy(
+            eqEnabled = enabled,
+            eqPresetId = presetId,
+            eqPreampDb = safePreamp,
+            eqBandsDb = normalizedBands
+        )
         equalizerBridge.update(
             isEnabled = enabled,
-            preampDb = preampDb,
-            bandGainsDb = bandsDb,
+            preampDb = safePreamp,
+            bandGainsDb = normalizedBands,
             isBypassedForBitPerfect = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive &&
                 latestSettings.usbBitPerfectEnabled
         )
         scope.launch {
-            settingsDataStore.saveEqualizer(enabled, presetId, preampDb, bandsDb)
+            settingsDataStore.saveEqualizer(enabled, presetId, safePreamp, normalizedBands)
         }
+    }
+
+    fun updateEqualizerBand(bandIndex: Int, gainDb: Float) {
+        if (bandIndex !in 0 until EqualizerPresets.BAND_COUNT) return
+        val updated = MutableList(EqualizerPresets.BAND_COUNT) { idx ->
+            (latestSettings.eqBandsDb.getOrNull(idx) ?: 0f).coerceIn(-12f, 12f)
+        }
+        updated[bandIndex] = gainDb.coerceIn(-12f, 12f)
+        updateEqualizer(
+            enabled = latestSettings.eqEnabled,
+            presetId = "custom",
+            preampDb = latestSettings.eqPreampDb,
+            bandsDb = updated
+        )
     }
 
     fun applyEqualizerPreset(presetId: String) {
@@ -851,6 +930,7 @@ class PlaybackController @Inject constructor(
         _audioFormatBadge.value = null
         _isCurrentOffline.value = false
         invalidatePreload()
+        releaseTransitionWakeLock()
         progressTracker.reset()
     }
 
@@ -1156,11 +1236,11 @@ class PlaybackController @Inject constructor(
             includeWindow = includeQueueWindow,
             likedTrackIds = likedTrackIds
         )
-        val playing = _isPlaying.value
+        val playing = if (isRemoteControlled) false else _isPlaying.value
         return PlaybackStateSnapshot(
             activeOwnerId = ownerId,
             isPlaying = playing,
-            isBuffering = _isLoading.value,
+            isBuffering = if (isRemoteControlled) false else _isLoading.value,
             positionMs = localPositionMs(),
             durationMs = localDurationMs(),
             playbackRate = if (playing) 1.0 else 0.0,
@@ -1168,9 +1248,9 @@ class PlaybackController @Inject constructor(
             isVolumeFixed = if (isRemoteControlled) _isRemoteVolumeFixed.value else audioDeviceManager.bitPerfectStatus.value.isFixedVolumeActive,
             repeatMode = FlowSyncRepeatMode.fromFlowRepeatMode(_repeatMode.value),
             isShuffled = _isShuffleEnabled.value,
-            lastPlayActionAtMs = lastPlayActionAtMs,
+            lastPlayActionAtMs = if (isRemoteControlled) null else lastPlayActionAtMs,
             audioOutputInfo = buildAudioOutputInfoDTO(),
-            currentTrack = trackDto,
+            currentTrack = if (isRemoteControlled) null else trackDto,
             queueVersion = queueVersion,
             currentQueueIndex = slice.currentQueueIndex,
             totalQueueCount = slice.totalQueueCount,
@@ -1189,16 +1269,65 @@ class PlaybackController @Inject constructor(
         seekPositionMs: Long?,
         forceRefresh: Boolean,
         autoPlay: Boolean,
-        specificVariant: YMDownloadInfo? = null
+        specificVariant: YMDownloadInfo? = null,
+        retryDelayMs: Long = 0L
     ) {
         currentLoadJob?.cancel()
         _isLoading.value = true
         _errorMessage.value = null
 
+        val canUsePreloaded = seekPositionMs == null &&
+            !forceRefresh &&
+            specificVariant == null &&
+            nextPreloadedCleanId == track.cleanTrackId &&
+            nextPreloadedItem != null
+
+        if (canUsePreloaded && orchestrator.promotePreparedNext(track.cleanTrackId, autoPlay)) {
+            _isCurrentOffline.value = nextPreloadedOffline
+            _currentStreamInfo.value = nextPreloadedInfo
+            _availableStreamInfos.value = nextPreloadedAllInfos
+            _audioFormatBadge.value = PlayerAudioFormatBadge(
+                codec = nextPreloadedInfo?.displayCodec ?: "OFFLINE",
+                bitrateKbps = nextPreloadedInfo?.bitrateInKbps ?: 0,
+                isLossless = nextPreloadedInfo?.isLossless ?: false,
+                isOffline = nextPreloadedOffline,
+                isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
+            )
+            audioDeviceManager.updateTrackSampleRate(44_100)
+            clearPreloadMetadataOnly()
+            if (autoPlay) {
+                ensureServiceStarted()
+            }
+            _isLoading.value = false
+            if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
+                hasReportedStartForCurrentTrack = true
+                waveDelegate?.onTrackStarted(track)
+            }
+            ensureProgressPolling()
+            remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+            releaseTransitionWakeLock()
+            return
+        }
+
+        val cachedPreload = if (canUsePreloaded) {
+            ResolvedTrackMedia(
+                mediaItem = nextPreloadedItem!!,
+                downloadInfo = nextPreloadedInfo,
+                allInfos = nextPreloadedAllInfos,
+                isOffline = nextPreloadedOffline
+            ).also { invalidatePreload() }
+        } else {
+            null
+        }
+
         val requestTrackId = track.id
+        acquireTransitionWakeLock()
         currentLoadJob = scope.launch {
             try {
-                val resolved = resolveTrackMediaItem(
+                if (retryDelayMs > 0L) {
+                    delay(retryDelayMs)
+                }
+                val resolved = cachedPreload ?: resolveTrackMediaItem(
                     track = track,
                     specificVariant = specificVariant,
                     forceRefresh = forceRefresh
@@ -1240,6 +1369,8 @@ class PlaybackController @Inject constructor(
                     is YMAPIException.Unauthorized -> "Сессия истекла. Войдите снова."
                     else -> "Не удалось воспроизвести трек: ${t.message ?: t::class.java.simpleName}"
                 }
+            } finally {
+                releaseTransitionWakeLock()
             }
         }
     }
@@ -1312,6 +1443,7 @@ class PlaybackController @Inject constructor(
     private fun handleTrackNaturalEnd() {
         if (isRemoteControlled) return
         val finished = _currentTrack.value ?: return
+        acquireTransitionWakeLock()
         val totalDur = progressTracker.progress.value.durationSec
         val played = maxOf(accumulatedPlayedSec, totalDur)
         waveDelegate?.onTrackFinished(finished, played)
@@ -1350,6 +1482,7 @@ class PlaybackController @Inject constructor(
             }
             else -> {
                 _isPlaying.value = false
+                releaseTransitionWakeLock()
                 remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
             }
         }
@@ -1357,24 +1490,31 @@ class PlaybackController @Inject constructor(
 
     private fun handlePlayerError(exception: PlaybackException) {
         val current = _currentTrack.value ?: return
-        val cause = exception.cause
-        val isHttpAuthError = cause is HttpDataSource.InvalidResponseCodeException &&
-            (cause.responseCode == 401 || cause.responseCode == 403 || cause.responseCode == 410)
+        val invalidResponse = generateSequence<Throwable>(exception) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+        val isHttpAuthOrExpired = invalidResponse != null &&
+            invalidResponse.responseCode in setOf(401, 403, 404, 410, 416)
 
-        if (!_isCurrentOffline.value && retryCount < MAX_STREAM_RETRIES && (isHttpAuthError || retryCount == 0)) {
+        if (!_isCurrentOffline.value && retryCount < MAX_STREAM_RETRIES) {
             retryCount++
-            val resumeMs = orchestrator.currentPositionMs()
+            playedSinceRetrySec = 0.0
+            val trackedMs = (progressTracker.progress.value.currentTimeSec * 1000.0).toLong()
+            val resumeMs = maxOf(orchestrator.currentPositionMs(), trackedMs)
+            val delayMs = if (isHttpAuthOrExpired) 150L else retryCount * 500L
             loadAndStartTrack(
                 track = current,
                 seekPositionMs = resumeMs,
                 forceRefresh = true,
-                autoPlay = true
+                autoPlay = true,
+                retryDelayMs = delayMs
             )
             return
         }
 
         _isLoading.value = false
         _isPlaying.value = false
+        releaseTransitionWakeLock()
         _errorMessage.value = "Ошибка потока: ${exception.message ?: exception.errorCodeName}"
     }
 
@@ -1396,6 +1536,13 @@ class PlaybackController @Inject constructor(
                         val delta = posSec - lastObservedTimeSec
                         if (delta in 0.0..2.0) {
                             accumulatedPlayedSec += delta
+                            if (retryCount > 0) {
+                                playedSinceRetrySec += delta
+                                if (playedSinceRetrySec >= 15.0) {
+                                    retryCount = 0
+                                    playedSinceRetrySec = 0.0
+                                }
+                            }
                         }
                     }
                     lastObservedTimeSec = posSec
@@ -1517,6 +1664,8 @@ class PlaybackController @Inject constructor(
                         if (_isShuffleEnabled.value) {
                             unshuffledQueue = unshuffledQueue + uniqueNew
                         }
+                        queueVersion++
+                        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
                     }
                 }
                 val advance = pendingContinuationAdvance
@@ -1530,7 +1679,7 @@ class PlaybackController @Inject constructor(
         }
     }
 
-    private fun invalidatePreload() {
+    private fun clearPreloadMetadataOnly() {
         prefetchJob?.cancel()
         prefetchJob = null
         nextPreloadedItem = null
@@ -1538,7 +1687,34 @@ class PlaybackController @Inject constructor(
         nextPreloadedInfo = null
         nextPreloadedAllInfos = emptyList()
         nextPreloadedOffline = false
+    }
+
+    private fun invalidatePreload() {
+        clearPreloadMetadataOnly()
         orchestrator.clearPreloadedNext()
+    }
+
+    private fun acquireTransitionWakeLock() {
+        runCatching {
+            val wl = transitionWakeLock ?: run {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "flow:playback_transition").apply {
+                    setReferenceCounted(false)
+                }.also { transitionWakeLock = it }
+            }
+            if (!wl.isHeld) {
+                wl.acquire(25_000L)
+            }
+        }
+    }
+
+    private fun releaseTransitionWakeLock() {
+        runCatching {
+            val wl = transitionWakeLock ?: return
+            if (wl.isHeld) {
+                wl.release()
+            }
+        }
     }
 
     fun setPlaybackServiceActive(active: Boolean) {
@@ -1559,6 +1735,6 @@ class PlaybackController @Inject constructor(
     }
 
     companion object {
-        private const val MAX_STREAM_RETRIES = 2
+        private const val MAX_STREAM_RETRIES = 4
     }
 }

@@ -70,7 +70,8 @@ data class FlowSyncCoordinatorConfig(
     val volumeThrottleMs: Long = 100L,
     val handoffTimeoutMs: Int = 18_000,
     val wolWaitTimeoutMs: Long = 8_000L,
-    val handoffCooldownMs: Long = 2_500L
+    val handoffCooldownMs: Long = 2_500L,
+    val shortDisconnectGraceMs: Long = 15_000L
 ) {
     companion object {
         val SPEC_DEFAULT = FlowSyncCoordinatorConfig()
@@ -193,6 +194,8 @@ class FlowSyncCoordinator internal constructor(
     private val revisionGuard = FlowSyncRevisionGuard()
     private var stateRevision: Long = 0L
     private var lastPublishedQueueVersion: Long = -1L
+    private var lastPublishedQueueWindowRange: IntRange? = null
+    private var lastPublishedQueueTotalCount: Int = -1
     private var latestSettings: FlowUserSettings = FlowUserSettings()
     private var lastRemoteSnapshot: PlaybackStateSnapshot? = null
     private var lastConnectedEndpoint: FlowSyncEndpoint? = null
@@ -206,6 +209,12 @@ class FlowSyncCoordinator internal constructor(
     private var seekLockUntilElapsedMs: Long = 0L
     private var lastSeekSentElapsedMs: Long = 0L
     private var lastVolumeSentElapsedMs: Long = 0L
+    private var pendingThrottledSeekCommand: CommandPayload? = null
+    private var seekThrottleFlushJob: Job? = null
+    private var pendingThrottledVolumeCommand: CommandPayload? = null
+    private var volumeThrottleFlushJob: Job? = null
+    private var pendingMacAudioOutputAfterHandoff: CommandPayload? = null
+    private var disconnectGraceJob: Job? = null
     private var pausedMacForCall: Boolean = false
 
     private data class PendingOutgoingHandoff(
@@ -290,8 +299,47 @@ class FlowSyncCoordinator internal constructor(
         }
         startTransportEventCollection()
         observeSettings()
+        observeDiscoveredPeers()
         startHeartbeatLoop()
         scope.launch { rebuildSharedAudioPool() }
+    }
+
+    private fun observeDiscoveredPeers() {
+        scope.launch {
+            discoveryManager.discoveredPeers.collect { peers ->
+                if (!latestSettings.flowSyncEnabled) return@collect
+                val compatible = peers.filter { it.matchesAccount }
+                if (compatible.isEmpty()) return@collect
+
+                val pairedPeer = compatible.firstOrNull { peer ->
+                    keyStore.getPeer(peer.deviceId) != null
+                } ?: return@collect
+
+                val endpoint = pairedPeer.toEndpoint()
+                val prev = lastConnectedEndpoint
+                val changed = prev == null || prev.host != endpoint.host || prev.port != endpoint.port
+                if (changed) {
+                    lastConnectedEndpoint = endpoint
+                    settingsDataStore.savePreferredMacEndpoint(
+                        deviceId = endpoint.deviceId,
+                        name = endpoint.displayName,
+                        host = endpoint.host,
+                        port = endpoint.port,
+                        macAddress = endpoint.macAddress ?: prev?.macAddress
+                    )
+                }
+
+                val client = transport as? FlowSyncClient
+                val st = transport.state.value
+                if (_connectedPeer.value == null &&
+                    (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed)
+                ) {
+                    runCatching { transport.connect(endpoint) }
+                } else {
+                    client?.updateEndpointAndReconnectIfNeeded(endpoint)
+                }
+            }
+        }
     }
 
     fun attachPlaybackServiceObserver(
@@ -443,7 +491,7 @@ class FlowSyncCoordinator internal constructor(
      * Transfers playback from Android -> Mac (`Scenario A`), waking Mac via WoL if sleeping,
      * preloading on Mac, fading out Android (150ms), releasing A2DP best-effort, and committing.
      */
-    fun initiateHandoffToMac() {
+    fun initiateHandoffToMac(overrideHeadphoneMode: HeadphoneMode? = null) {
         if (isRemoteControlled) return
         if (_handoffState.value.isInProgress) return
 
@@ -455,6 +503,7 @@ class FlowSyncCoordinator internal constructor(
             if (peer == null) {
                 peer = wakeAndAwaitMacConnection()
                 if (peer == null) {
+                    pendingMacAudioOutputAfterHandoff = null
                     _handoffState.value = FlowSyncHandoffState.Failed(
                         HandoffAbortReason.PEER_DISCONNECTED,
                         "Mac не отвечает"
@@ -465,7 +514,7 @@ class FlowSyncCoordinator internal constructor(
                 }
             }
 
-            val mode = latestSettings.flowSyncHeadphoneMode
+            val mode = overrideHeadphoneMode ?: latestSettings.flowSyncHeadphoneMode
             if (transferHeadphonesForMode(mode)) {
                 awaitBtHandoffCooldownIfNeeded()
             }
@@ -638,8 +687,14 @@ class FlowSyncCoordinator internal constructor(
             while (_connectedPeer.value == null) {
                 val discovered = discoveryManager.compatiblePeers()
                     .firstOrNull { it.deviceId == paired.peerDeviceId || keyStore.getPeer(it.deviceId) != null }
-                if (discovered != null && transportState.value is FlowSyncTransportState.Stopped) {
-                    runCatching { transport.connect(discovered.toEndpoint()) }
+                if (discovered != null) {
+                    val endpoint = discovered.toEndpoint()
+                    val st = transportState.value
+                    if (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed) {
+                        runCatching { transport.connect(endpoint) }
+                    } else {
+                        (transport as? FlowSyncClient)?.updateEndpointAndReconnectIfNeeded(endpoint)
+                    }
                 }
                 delay(200L)
             }
@@ -655,7 +710,32 @@ class FlowSyncCoordinator internal constructor(
         if (command.action == FlowSyncCommandAction.SET_VOLUME ||
             command.action == FlowSyncCommandAction.ADJUST_VOLUME
         ) {
-            if (now - lastVolumeSentElapsedMs < config.volumeThrottleMs) return
+            val elapsed = now - lastVolumeSentElapsedMs
+            if (elapsed < config.volumeThrottleMs) {
+                val existing = pendingThrottledVolumeCommand
+                pendingThrottledVolumeCommand = if (
+                    command.action == FlowSyncCommandAction.ADJUST_VOLUME &&
+                    existing?.action == FlowSyncCommandAction.ADJUST_VOLUME
+                ) {
+                    CommandPayload.adjustVolume((existing.delta ?: 0f) + (command.delta ?: 0f))
+                } else {
+                    command
+                }
+                if (volumeThrottleFlushJob?.isActive != true) {
+                    val waitMs = (config.volumeThrottleMs - elapsed).coerceAtLeast(10L)
+                    volumeThrottleFlushJob = scope.launch {
+                        delay(waitMs)
+                        volumeThrottleFlushJob = null
+                        val flushed = pendingThrottledVolumeCommand ?: return@launch
+                        pendingThrottledVolumeCommand = null
+                        onRemoteCommand(flushed)
+                    }
+                }
+                return
+            }
+            pendingThrottledVolumeCommand = null
+            volumeThrottleFlushJob?.cancel()
+            volumeThrottleFlushJob = null
             lastVolumeSentElapsedMs = now
         }
         scope.launch {
@@ -676,7 +756,25 @@ class FlowSyncCoordinator internal constructor(
         )
         activeRemoteSyncPlayer?.updateInterpolatedPosition(safePos)
 
-        if (now - lastSeekSentElapsedMs < config.seekThrottleMs) return
+        val elapsed = now - lastSeekSentElapsedMs
+        if (elapsed < config.seekThrottleMs) {
+            pendingThrottledSeekCommand = CommandPayload.seek(safePos)
+            if (seekThrottleFlushJob?.isActive != true) {
+                val waitMs = (config.seekThrottleMs - elapsed).coerceAtLeast(10L)
+                seekThrottleFlushJob = scope.launch {
+                    delay(waitMs)
+                    seekThrottleFlushJob = null
+                    val flushed = pendingThrottledSeekCommand ?: return@launch
+                    pendingThrottledSeekCommand = null
+                    lastSeekSentElapsedMs = elapsedRealtimeMsProvider()
+                    runCatching { sendEnvelope(FlowSyncPayload.Command(flushed)) }
+                }
+            }
+            return
+        }
+        pendingThrottledSeekCommand = null
+        seekThrottleFlushJob?.cancel()
+        seekThrottleFlushJob = null
         lastSeekSentElapsedMs = now
         scope.launch {
             runCatching { sendEnvelope(FlowSyncPayload.Command(CommandPayload.seek(safePos))) }
@@ -684,6 +782,8 @@ class FlowSyncCoordinator internal constructor(
     }
 
     override fun onRemoteToggleLike(track: com.flow.yandexmusic.domain.model.YMTrack) {
+        val nextLiked = !likesRepository.isLiked(track.cleanTrackId)
+        likesRepository.setOptimisticRemoteLikeState(track, nextLiked)
         if (!isRemoteControlled || _connectedPeer.value == null) return
         scope.launch {
             runCatching {
@@ -730,6 +830,12 @@ class FlowSyncCoordinator internal constructor(
             is FlowSyncTransportEvent.PeerPaired -> Unit
 
             is FlowSyncTransportEvent.PeerConnected -> {
+                disconnectGraceJob?.cancel()
+                disconnectGraceJob = null
+                revisionGuard.reset(0L)
+                lastPublishedQueueVersion = -1L
+                lastPublishedQueueWindowRange = null
+                lastPublishedQueueTotalCount = -1
                 _connectedPeer.value = ConnectedFlowSyncPeer(
                     peerId = event.peerId,
                     peerName = event.peerName,
@@ -747,7 +853,16 @@ class FlowSyncCoordinator internal constructor(
             }
 
             is FlowSyncTransportEvent.PeerDisconnected -> {
-                handleDisconnectedCleanup(restoreLocalIfRemote = false)
+                if (event.closeCode == 1000 || config.shortDisconnectGraceMs <= 0L) {
+                    handleDisconnectedCleanup(restoreLocalIfRemote = false)
+                } else {
+                    disconnectGraceJob?.cancel()
+                    disconnectGraceJob = scope.launch {
+                        delay(config.shortDisconnectGraceMs)
+                        disconnectGraceJob = null
+                        handleDisconnectedCleanup(restoreLocalIfRemote = false)
+                    }
+                }
             }
 
             is FlowSyncTransportEvent.RttUpdated -> {
@@ -915,6 +1030,13 @@ class FlowSyncCoordinator internal constructor(
         )
         activeRemoteSyncPlayer?.updateFromSnapshot(effectiveSnapshot, effectiveMs)
 
+        effectiveSnapshot.currentTrack?.let { remoteTrackDto ->
+            likesRepository.reconcileRemoteLikeState(
+                track = remoteTrackDto.toYMTrack(),
+                isLiked = remoteTrackDto.isLiked
+            )
+        }
+
         effectiveSnapshot.rotorState?.let { rotorDto ->
             waveSessionController.applySyncDTO(rotorDto)
         }
@@ -956,6 +1078,14 @@ class FlowSyncCoordinator internal constructor(
             }
             FlowSyncCommandAction.TOGGLE_SHUFFLE -> playbackController.toggleShuffle()
             FlowSyncCommandAction.PLAY_QUEUE_INDEX -> command.index?.let(playbackController::playTrack)
+            FlowSyncCommandAction.REMOVE_QUEUE_INDEX -> command.index?.let(playbackController::removeFromQueue)
+            FlowSyncCommandAction.MOVE_QUEUE_ITEM -> {
+                val fromIdx = command.fromIndex
+                val toIdx = command.toIndex
+                if (fromIdx != null && toIdx != null) {
+                    playbackController.moveQueueItem(fromIdx, toIdx)
+                }
+            }
             FlowSyncCommandAction.PLAY_TRACK_CONTEXT -> {
                 val tracks = command.tracks?.map { it.toYMTrack() }.orEmpty()
                 if (tracks.isNotEmpty()) {
@@ -1231,6 +1361,10 @@ class FlowSyncCoordinator internal constructor(
             )
             runCatching { sendEnvelope(FlowSyncPayload.HandoffCommit(commit)) }
             _handoffState.value = FlowSyncHandoffState.Idle
+            pendingMacAudioOutputAfterHandoff?.let { pendingCmd ->
+                pendingMacAudioOutputAfterHandoff = null
+                runCatching { sendEnvelope(FlowSyncPayload.Command(pendingCmd)) }
+            }
         } finally {
             releaseHandoffWakeLock()
         }
@@ -1297,6 +1431,10 @@ class FlowSyncCoordinator internal constructor(
             stateRevision++
             revisionGuard.reset(0L)
             _handoffState.value = FlowSyncHandoffState.Idle
+            pendingMacAudioOutputAfterHandoff?.let { pendingCmd ->
+                pendingMacAudioOutputAfterHandoff = null
+                runCatching { sendEnvelope(FlowSyncPayload.Command(pendingCmd)) }
+            }
             waveSessionController.cancelPendingWaveWork()
             playbackController.setRemoteControlled(true, ownerName = peerName)
             sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
@@ -1349,6 +1487,15 @@ class FlowSyncCoordinator internal constructor(
             _activeOwnerId.value = localDeviceId
             stateRevision++
             revisionGuard.reset(stateRevision)
+            lastPublishedQueueVersion = -1L
+            lastPublishedQueueWindowRange = null
+            lastPublishedQueueTotalCount = -1
+            seekThrottleFlushJob?.cancel()
+            seekThrottleFlushJob = null
+            pendingThrottledSeekCommand = null
+            volumeThrottleFlushJob?.cancel()
+            volumeThrottleFlushJob = null
+            pendingThrottledVolumeCommand = null
             stopInterpolationLoop()
 
             snapshot.rotorState?.let { rotorDto ->
@@ -1504,7 +1651,23 @@ class FlowSyncCoordinator internal constructor(
         } else {
             null
         }
-        val shouldInclude = includeQueueWindow || (playbackController.queueVersion != lastPublishedQueueVersion)
+        val queueCount = playbackController.queue.value.size
+        val curIdx = if (queueCount > 0) playbackController.currentIndex.value.coerceIn(0, queueCount - 1) else 0
+        val shiftedOutsideWindow = if (!playbackController.isRemoteControlled && queueCount > 0) {
+            val range = lastPublishedQueueWindowRange
+            if (range == null || lastPublishedQueueTotalCount != queueCount) {
+                true
+            } else {
+                val nearStart = curIdx < range.first + 1 && range.first > 0
+                val nearEnd = curIdx + 5 > range.last && range.last < queueCount - 1
+                nearStart || nearEnd || curIdx !in range
+            }
+        } else {
+            false
+        }
+        val shouldInclude = includeQueueWindow ||
+            (playbackController.queueVersion != lastPublishedQueueVersion) ||
+            shiftedOutsideWindow
         val snap = playbackController.buildPlaybackSnapshot(
             ownerId = owner,
             likedTrackIds = likesRepository.likedTrackIds.value,
@@ -1513,6 +1676,13 @@ class FlowSyncCoordinator internal constructor(
         )
         if (shouldInclude) {
             lastPublishedQueueVersion = playbackController.queueVersion
+            lastPublishedQueueTotalCount = snap.totalQueueCount
+            val win = snap.queueWindow
+            lastPublishedQueueWindowRange = if (!win.isNullOrEmpty()) {
+                snap.queueWindowStart..(snap.queueWindowStart + win.size - 1)
+            } else {
+                null
+            }
         }
         return snap
     }
@@ -1557,6 +1727,15 @@ class FlowSyncCoordinator internal constructor(
     }
 
     private fun handleDisconnectedCleanup(restoreLocalIfRemote: Boolean) {
+        disconnectGraceJob?.cancel()
+        disconnectGraceJob = null
+        seekThrottleFlushJob?.cancel()
+        seekThrottleFlushJob = null
+        pendingThrottledSeekCommand = null
+        volumeThrottleFlushJob?.cancel()
+        volumeThrottleFlushJob = null
+        pendingThrottledVolumeCommand = null
+        pendingMacAudioOutputAfterHandoff = null
         _connectedPeer.value = null
         remoteAudioDevices = emptyList()
         scope.launch { rebuildSharedAudioPool() }
@@ -1852,16 +2031,16 @@ class FlowSyncCoordinator internal constructor(
             }
 
             if (device.hostPlatform == "macos") {
+                val cmd = CommandPayload.selectAudioOutput(
+                    deviceId = device.systemDeviceId ?: device.id,
+                    headphoneMac = null,
+                    headphoneName = device.name,
+                    targetPlatform = "macos"
+                )
                 if (isLocalOwner && _connectedPeer.value != null) {
-                    initiateHandoffToMac()
-                }
-                if (_connectedPeer.value != null) {
-                    val cmd = CommandPayload.selectAudioOutput(
-                        deviceId = device.systemDeviceId ?: device.id,
-                        headphoneMac = null,
-                        headphoneName = device.name,
-                        targetPlatform = "macos"
-                    )
+                    pendingMacAudioOutputAfterHandoff = cmd
+                    initiateHandoffToMac(overrideHeadphoneMode = HeadphoneMode.SPEAKERS_ONLY)
+                } else if (_connectedPeer.value != null) {
                     runCatching { sendEnvelope(FlowSyncPayload.Command(cmd)) }
                 }
             }

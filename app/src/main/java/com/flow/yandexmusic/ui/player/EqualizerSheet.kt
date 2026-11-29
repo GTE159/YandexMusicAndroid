@@ -36,6 +36,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +59,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flow.yandexmusic.audio.dsp.EqualizerPresets
@@ -69,11 +78,28 @@ fun EqualizerSheet(
     onDismiss: () -> Unit,
     onUpdate: (enabled: Boolean, presetId: String, preampDb: Float, bandsDb: List<Float>) -> Unit,
     onSelectPreset: (String) -> Unit,
-    onReset: () -> Unit
+    onReset: () -> Unit,
+    onBandChange: ((bandIndex: Int, gainDb: Float) -> Unit)? = null
 ) {
     val palette = FlowTheme.palette
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val eqInteractive = enabled && !isBypassedForBitPerfect
+
+    var draftBands by remember { mutableStateOf(normalizeEqBands(bandsDb)) }
+    var draftPreamp by remember { mutableFloatStateOf(preampDb.coerceIn(-12f, 12f)) }
+    var isDraggingBand by remember { mutableStateOf(false) }
+    var lastLocalBandTouchMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(presetId, bandsDb) {
+        if (!isDraggingBand && (System.currentTimeMillis() - lastLocalBandTouchMs) > 450L) {
+            draftBands = normalizeEqBands(bandsDb)
+        }
+    }
+    LaunchedEffect(presetId, preampDb) {
+        if ((System.currentTimeMillis() - lastLocalBandTouchMs) > 450L) {
+            draftPreamp = preampDb.coerceIn(-12f, 12f)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -92,31 +118,46 @@ fun EqualizerSheet(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "10-полосный эквалайзер",
-                        fontSize = 19.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        color = palette.fg
+                        color = palette.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Biquad IIR · Real-time AudioProcessor",
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = palette.fg40
+                        color = palette.fg40,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onReset) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = {
+                            lastLocalBandTouchMs = 0L
+                            draftPreamp = 0f
+                            draftBands = EqualizerPresets.FLAT.bandGainsDb.toList()
+                            onReset()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
                         Icon(Icons.Filled.RestartAlt, null, modifier = Modifier.size(16.dp), tint = palette.fg60)
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Сброс", fontSize = 12.sp, color = palette.fg60)
+                        Text("Сброс", fontSize = 12.sp, color = palette.fg60, maxLines = 1)
                     }
                     Switch(
                         checked = enabled,
-                        onCheckedChange = { onUpdate(it, presetId, preampDb, bandsDb) },
+                        onCheckedChange = { onUpdate(it, presetId, draftPreamp, draftBands) },
                         colors = SwitchDefaults.colors(
                             checkedTrackColor = palette.accent,
                             checkedThumbColor = palette.onAccent
@@ -147,7 +188,7 @@ fun EqualizerSheet(
 
             // Smooth Bezier EQ Frequency Response Curve
             EqCurvePreview(
-                bandsDb = bandsDb,
+                bandsDb = draftBands,
                 enabled = eqInteractive
             )
 
@@ -159,7 +200,12 @@ fun EqualizerSheet(
                     FlowPillChip(
                         label = preset.title,
                         selected = preset.id == presetId,
-                        onClick = { onSelectPreset(preset.id) }
+                        onClick = {
+                            lastLocalBandTouchMs = 0L
+                            draftPreamp = preset.preampDb
+                            draftBands = preset.bandGainsDb.toList()
+                            onSelectPreset(preset.id)
+                        }
                     )
                 }
             }
@@ -182,9 +228,11 @@ fun EqualizerSheet(
                     modifier = Modifier.width(54.dp)
                 )
                 Slider(
-                    value = preampDb.coerceIn(-12f, 12f),
+                    value = draftPreamp.coerceIn(-12f, 12f),
                     onValueChange = { next ->
-                        onUpdate(enabled, "custom", next, bandsDb)
+                        lastLocalBandTouchMs = System.currentTimeMillis()
+                        draftPreamp = next.coerceIn(-12f, 12f)
+                        onUpdate(enabled, "custom", draftPreamp, draftBands)
                     },
                     valueRange = -12f..12f,
                     enabled = eqInteractive,
@@ -195,9 +243,9 @@ fun EqualizerSheet(
                         inactiveTrackColor = palette.surfaceComponentHover
                     )
                 )
-                val sign = if (preampDb > 0.05f) "+" else ""
+                val sign = if (draftPreamp > 0.05f) "+" else ""
                 Text(
-                    text = "$sign${String.format(Locale.US, "%.1f", preampDb)}",
+                    text = "$sign${String.format(Locale.US, "%.1f", draftPreamp)}",
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (eqInteractive) palette.accent else palette.fg40,
@@ -217,16 +265,29 @@ fun EqualizerSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 EqualizerPresets.BAND_LABELS.forEachIndexed { idx, label ->
-                    val gain = bandsDb.getOrElse(idx) { 0f }
+                    val gain = draftBands.getOrElse(idx) { 0f }
                     EqVerticalFader(
                         label = label,
                         valueDb = gain,
                         enabled = eqInteractive,
+                        onDragActiveChange = { dragging ->
+                            isDraggingBand = dragging
+                            if (!dragging) {
+                                lastLocalBandTouchMs = System.currentTimeMillis()
+                            }
+                        },
                         onValueChange = { next ->
-                            val updated = bandsDb.toMutableList()
+                            val clamped = next.coerceIn(-12f, 12f)
+                            lastLocalBandTouchMs = System.currentTimeMillis()
+                            val updated = draftBands.toMutableList()
                             while (updated.size < EqualizerPresets.BAND_COUNT) updated.add(0f)
-                            updated[idx] = next
-                            onUpdate(enabled, "custom", preampDb, updated)
+                            updated[idx] = clamped
+                            draftBands = updated
+                            if (onBandChange != null) {
+                                onBandChange(idx, clamped)
+                            } else {
+                                onUpdate(enabled, "custom", draftPreamp, updated)
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -312,12 +373,16 @@ private fun EqVerticalFader(
     label: String,
     valueDb: Float,
     enabled: Boolean,
+    onDragActiveChange: (Boolean) -> Unit,
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = FlowTheme.palette
     val activeColor = if (enabled) palette.accent else palette.fg40
     val clamped = valueDb.coerceIn(-12f, 12f)
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOnDragActiveChange by rememberUpdatedState(onDragActiveChange)
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
 
     Column(
         modifier = modifier,
@@ -336,20 +401,30 @@ private fun EqVerticalFader(
             modifier = Modifier
                 .width(28.dp)
                 .height(148.dp)
-                .pointerInput(enabled) {
-                    if (!enabled) return@pointerInput
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
+                        if (!currentEnabled) return@detectTapGestures
                         val norm = (1f - (offset.y / size.height.toFloat())).coerceIn(0f, 1f)
-                        onValueChange(norm * 24f - 12f)
+                        currentOnValueChange(norm * 24f - 12f)
                     }
                 }
-                .pointerInput(enabled) {
-                    if (!enabled) return@pointerInput
-                    detectVerticalDragGestures { change, _ ->
-                        change.consume()
-                        val norm = (1f - (change.position.y / size.height.toFloat())).coerceIn(0f, 1f)
-                        onValueChange(norm * 24f - 12f)
-                    }
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            if (!currentEnabled) return@detectVerticalDragGestures
+                            currentOnDragActiveChange(true)
+                            val norm = (1f - (startOffset.y / size.height.toFloat())).coerceIn(0f, 1f)
+                            currentOnValueChange(norm * 24f - 12f)
+                        },
+                        onDragEnd = { currentOnDragActiveChange(false) },
+                        onDragCancel = { currentOnDragActiveChange(false) },
+                        onVerticalDrag = { change, _ ->
+                            if (!currentEnabled) return@detectVerticalDragGestures
+                            change.consume()
+                            val norm = (1f - (change.position.y / size.height.toFloat())).coerceIn(0f, 1f)
+                            currentOnValueChange(norm * 24f - 12f)
+                        }
+                    )
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -416,3 +491,8 @@ private fun EqVerticalFader(
         )
     }
 }
+
+private fun normalizeEqBands(bandsDb: List<Float>): List<Float> =
+    List(EqualizerPresets.BAND_COUNT) { idx ->
+        (bandsDb.getOrNull(idx) ?: 0f).coerceIn(-12f, 12f)
+    }

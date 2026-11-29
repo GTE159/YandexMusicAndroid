@@ -18,7 +18,7 @@ import kotlin.math.sqrt
 /**
  * Custom 10-band RBJ Biquad IIR AudioProcessor for AndroidX Media3.
  * Never uses android.media.audiofx.Equalizer.
- * Supports C.ENCODING_PCM_FLOAT and C.ENCODING_PCM_16BIT with zero-allocation real-time processing
+ * Supports PCM_FLOAT, PCM_16BIT, PCM_24BIT, and PCM_32BIT with zero-allocation real-time processing
  * and zero-overhead pass-through when bypassed or neutral.
  */
 @OptIn(UnstableApi::class)
@@ -45,7 +45,11 @@ class TenBandEqAudioProcessor(
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val encoding = inputAudioFormat.encoding
-        if (encoding != C.ENCODING_PCM_FLOAT && encoding != C.ENCODING_PCM_16BIT) {
+        if (encoding != C.ENCODING_PCM_FLOAT &&
+            encoding != C.ENCODING_PCM_16BIT &&
+            encoding != C.ENCODING_PCM_24BIT &&
+            encoding != C.ENCODING_PCM_32BIT
+        ) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         if (inputAudioFormat.channelCount <= 0 || inputAudioFormat.sampleRate <= 0) {
@@ -89,6 +93,8 @@ class TenBandEqAudioProcessor(
         when (inputAudioFormat.encoding) {
             C.ENCODING_PCM_FLOAT -> processFloatBuffer(inputBuffer, out, remaining)
             C.ENCODING_PCM_16BIT -> processPcm16Buffer(inputBuffer, out, remaining)
+            C.ENCODING_PCM_24BIT -> processPcm24Buffer(inputBuffer, out, remaining)
+            C.ENCODING_PCM_32BIT -> processPcm32Buffer(inputBuffer, out, remaining)
             else -> {
                 out.put(inputBuffer)
             }
@@ -133,6 +139,57 @@ class TenBandEqAudioProcessor(
         }
         input.position(input.position() + frameCount * channels * 2)
         output.position(output.position() + frameCount * channels * 2)
+    }
+
+    private fun processPcm24Buffer(input: ByteBuffer, output: ByteBuffer, remainingBytes: Int) {
+        val channels = inputAudioFormat.channelCount
+        val bytesPerFrame = channels * 3
+        if (bytesPerFrame <= 0) return
+        val frameCount = remainingBytes / bytesPerFrame
+
+        val gain = preampLinear.toDouble()
+        val inv8388608 = 1.0 / 8388608.0
+        for (frame in 0 until frameCount) {
+            for (ch in 0 until channels) {
+                val b0Byte = input.get().toInt() and 0xFF
+                val b1Byte = input.get().toInt() and 0xFF
+                val b2Byte = input.get().toInt()
+                val sample24 = (b2Byte shl 16) or (b1Byte shl 8) or b0Byte
+                val normalized = sample24.toDouble() * inv8388608 * gain
+                val filtered = softClamp(processSample(normalized, ch))
+                val scaled = (filtered * 8388607.0).toInt().coerceIn(-8388608, 8388607)
+                output.put((scaled and 0xFF).toByte())
+                output.put(((scaled ushr 8) and 0xFF).toByte())
+                output.put(((scaled ushr 16) and 0xFF).toByte())
+            }
+        }
+        val leftover = remainingBytes - frameCount * bytesPerFrame
+        for (i in 0 until leftover) {
+            output.put(input.get())
+        }
+    }
+
+    private fun processPcm32Buffer(input: ByteBuffer, output: ByteBuffer, remainingBytes: Int) {
+        val channels = inputAudioFormat.channelCount
+        val totalSamples = remainingBytes / 4
+        val frameCount = totalSamples / channels
+        val inInt = input.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+        val outInt = output.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+
+        val gain = preampLinear.toDouble()
+        val inv2147483648 = 1.0 / 2147483648.0
+        for (frame in 0 until frameCount) {
+            for (ch in 0 until channels) {
+                val normalized = inInt.get().toDouble() * inv2147483648 * gain
+                val filtered = softClamp(processSample(normalized, ch))
+                val scaled = (filtered * 2147483647.0).toLong()
+                    .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                    .toInt()
+                outInt.put(scaled)
+            }
+        }
+        input.position(input.position() + frameCount * channels * 4)
+        output.position(output.position() + frameCount * channels * 4)
     }
 
     private fun processSample(initialSample: Double, channel: Int): Double {

@@ -158,11 +158,13 @@ class RemoteSyncPlayer(
             else -> Player.STATE_READY
         }
 
-        val volumePercent = ((snap?.volume ?: 1f).coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
+        val volumeSteps = ((snap?.volume ?: 1f).coerceIn(0f, 1f) * VOLUME_STEPS.toFloat())
+            .roundToInt()
+            .coerceIn(0, VOLUME_STEPS)
         val routingId = snap?.activeOwnerId?.takeIf { it.isNotBlank() } ?: "flow_mac_remote"
         val deviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
             .setMinVolume(0)
-            .setMaxVolume(100)
+            .setMaxVolume(VOLUME_STEPS)
             .setRoutingControllerId(routingId)
             .build()
 
@@ -190,8 +192,8 @@ class RemoteSyncPlayer(
             .setRepeatMode(repeatMode)
             .setShuffleModeEnabled(snap?.isShuffled == true)
             .setDeviceInfo(deviceInfo)
-            .setDeviceVolume(volumePercent)
-            .setIsDeviceMuted(volumePercent == 0)
+            .setDeviceVolume(volumeSteps)
+            .setIsDeviceMuted(volumeSteps == 0)
             .build()
     }
 
@@ -227,7 +229,8 @@ class RemoteSyncPlayer(
 
     override fun handleSetDeviceVolume(deviceVolume: Int, flags: Int): ListenableFuture<*> {
         if (currentSnapshot?.isVolumeFixed != true) {
-            val normalized = (deviceVolume.coerceIn(0, 100) / 100f)
+            val normalized = (deviceVolume.coerceIn(0, VOLUME_STEPS) / VOLUME_STEPS.toFloat()).coerceIn(0f, 1f)
+            applyOptimisticVolume(normalized)
             delegate.onRemoteSetVolume(normalized)
         }
         return Futures.immediateVoidFuture()
@@ -235,23 +238,43 @@ class RemoteSyncPlayer(
 
     override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> {
         if (currentSnapshot?.isVolumeFixed != true) {
-            delegate.onRemoteAdjustVolume(0.05f)
+            val cur = currentSnapshot?.volume ?: 1f
+            applyOptimisticVolume((cur + VOLUME_STEP_DELTA).coerceIn(0f, 1f))
+            delegate.onRemoteAdjustVolume(VOLUME_STEP_DELTA)
         }
         return Futures.immediateVoidFuture()
     }
 
     override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> {
         if (currentSnapshot?.isVolumeFixed != true) {
-            delegate.onRemoteAdjustVolume(-0.05f)
+            val cur = currentSnapshot?.volume ?: 1f
+            applyOptimisticVolume((cur - VOLUME_STEP_DELTA).coerceIn(0f, 1f))
+            delegate.onRemoteAdjustVolume(-VOLUME_STEP_DELTA)
         }
         return Futures.immediateVoidFuture()
     }
 
     override fun handleSetDeviceMuted(muted: Boolean, flags: Int): ListenableFuture<*> {
         if (currentSnapshot?.isVolumeFixed != true) {
-            delegate.onRemoteSetVolume(if (muted) 0f else lastNonZeroVolume)
+            val target = if (muted) 0f else lastNonZeroVolume
+            applyOptimisticVolume(target)
+            delegate.onRemoteSetVolume(target)
         }
         return Futures.immediateVoidFuture()
+    }
+
+    private fun applyOptimisticVolume(normalized: Float) {
+        val clamped = normalized.coerceIn(0f, 1f)
+        if (clamped > 0.01f) {
+            lastNonZeroVolume = clamped
+        }
+        currentSnapshot = currentSnapshot?.copy(volume = clamped)
+        invalidateState()
+    }
+
+    companion object {
+        private const val VOLUME_STEPS = 20
+        private const val VOLUME_STEP_DELTA = 1f / VOLUME_STEPS.toFloat()
     }
 
     override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {

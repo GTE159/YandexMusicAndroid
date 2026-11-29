@@ -303,4 +303,52 @@ class FlowSyncCoordinatorAndClientTest {
             runCatching { server.shutdown() }
         }
     }
+
+    @Test
+    fun `FlowSyncClient treats auth timeout 4003 as transient reconnect rather than fatal auth failure`() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.close(FlowSyncConstants.CLOSE_CODE_AUTH_TIMEOUT, "AUTH_TIMEOUT")
+                }
+            })
+        )
+        server.start()
+        try {
+            val storage = InMemoryVaultStorage()
+            val keyStore = FlowSyncKeyStore(storage)
+            val client = FlowSyncClient(
+                context = null,
+                keyStore = keyStore,
+                userIdProvider = CurrentUserIdProvider { "111" }
+            )
+            val endpoint = FlowSyncEndpoint(
+                deviceId = "mac-1",
+                displayName = "Mac",
+                host = server.hostName,
+                port = server.port,
+                uidHash = "deadbeef1234"
+            )
+            val authRejectedEvents = mutableListOf<FlowSyncTransportEvent.AuthenticationRejected>()
+            val reconnectingDeferred = CompletableDeferred<FlowSyncTransportState.Reconnecting>()
+            val job = launch {
+                client.events.collect { ev ->
+                    if (ev is FlowSyncTransportEvent.AuthenticationRejected) {
+                        authRejectedEvents.add(ev)
+                    } else if (ev is FlowSyncTransportEvent.StateChanged && ev.state is FlowSyncTransportState.Reconnecting) {
+                        reconnectingDeferred.complete(ev.state as FlowSyncTransportState.Reconnecting)
+                    }
+                }
+            }
+            client.connect(endpoint)
+            val reconnecting = withTimeout(5_000L) { reconnectingDeferred.await() }
+            assertEquals(1, reconnecting.attempt)
+            assertTrue(authRejectedEvents.isEmpty())
+            job.cancel()
+            client.disconnect("DONE")
+        } finally {
+            runCatching { server.shutdown() }
+        }
+    }
 }

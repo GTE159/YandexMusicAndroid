@@ -115,4 +115,65 @@ class TenBandEqAudioProcessorTest {
         assertEquals(12f, EqualizerPresets.clampGain(42f), 1e-6f)
         assertEquals(-12f, EqualizerPresets.clampGain(-99f), 1e-6f)
     }
+
+    @Test
+    fun pcm24AndPcm32FlacFormats_processCleanlyAndSupportMidTrackColdStartToggle() {
+        val bridge = EqualizerParameterBridge()
+        bridge.update(isEnabled = false, preampDb = 0f, bandGainsDb = EqualizerPresets.BASS_BOOST.bandGainsDb)
+
+        val proc24 = TenBandEqAudioProcessor(bridge)
+        proc24.configure(AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT))
+        proc24.flush()
+
+        val frames = 1024
+        val amplitude24 = (8388607.0 * 0.2).toInt()
+        val in24 = ByteBuffer.allocateDirect(frames * 2 * 3).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val v = (amplitude24 * sin(2.0 * PI * 60.0 * i / 48_000.0)).toInt()
+            repeat(2) {
+                in24.put((v and 0xFF).toByte())
+                in24.put(((v ushr 8) and 0xFF).toByte())
+                in24.put(((v ushr 16) and 0xFF).toByte())
+            }
+        }
+        in24.flip()
+
+        // While disabled -> passes through untouched
+        proc24.queueInput(in24.duplicate())
+        val passOut24 = proc24.getOutput()
+        assertEquals(frames * 2 * 3, passOut24.remaining())
+
+        // Cold-start mid-track enable on same instance (no track switch) -> boosts 60Hz cleanly
+        bridge.update(isEnabled = true, preampDb = 0f, bandGainsDb = EqualizerPresets.BASS_BOOST.bandGainsDb)
+        proc24.queueInput(in24)
+        val eqOut24 = proc24.getOutput()
+        assertEquals(frames * 2 * 3, eqOut24.remaining())
+        var sumSqEq = 0.0
+        for (i in 0 until frames) {
+            val b0 = eqOut24.get().toInt() and 0xFF
+            val b1 = eqOut24.get().toInt() and 0xFF
+            val b2 = eqOut24.get().toInt()
+            val sample = ((b2 shl 16) or (b1 shl 8) or b0) / 8388608.0
+            eqOut24.get(); eqOut24.get(); eqOut24.get() // skip right channel
+            if (i >= 512) sumSqEq += sample * sample
+        }
+        val rmsEq = sqrt(sumSqEq / 512.0)
+        val expectedInputRms = 0.2 / sqrt(2.0)
+        assertTrue("Expected 24-bit FLAC EQ boost (in=$expectedInputRms, out=$rmsEq)", rmsEq > expectedInputRms * 1.4)
+
+        // Verify 32-bit PCM path too
+        val proc32 = TenBandEqAudioProcessor(bridge)
+        proc32.configure(AudioProcessor.AudioFormat(96_000, 2, C.ENCODING_PCM_32BIT))
+        proc32.flush()
+        val in32 = ByteBuffer.allocateDirect(frames * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val s = ((2147483647.0 * 0.2) * sin(2.0 * PI * 60.0 * i / 96_000.0)).toInt()
+            in32.putInt(s)
+            in32.putInt(s)
+        }
+        in32.flip()
+        proc32.queueInput(in32)
+        val out32 = proc32.getOutput().order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(frames * 2 * 4, out32.remaining())
+    }
 }

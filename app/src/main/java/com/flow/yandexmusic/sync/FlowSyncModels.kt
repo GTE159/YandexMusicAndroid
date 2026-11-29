@@ -44,6 +44,7 @@ object FlowSyncConstants {
     const val MAX_RECENT_SEEN_TRACK_IDS: Int = 100
     const val CLOSE_CODE_UNAUTHORIZED: Int = 4001
     const val CLOSE_CODE_ACCOUNT_MISMATCH: Int = 4002
+    const val CLOSE_CODE_AUTH_TIMEOUT: Int = 4003
 }
 
 val FlowSyncJson: Json = Json {
@@ -813,6 +814,12 @@ enum class FlowSyncCommandAction(val rawValue: String) {
     @SerialName("playQueueIndex")
     PLAY_QUEUE_INDEX("playQueueIndex"),
 
+    @SerialName("removeQueueIndex")
+    REMOVE_QUEUE_INDEX("removeQueueIndex"),
+
+    @SerialName("moveQueueItem")
+    MOVE_QUEUE_ITEM("moveQueueItem"),
+
     @SerialName("playTrackContext")
     PLAY_TRACK_CONTEXT("playTrackContext"),
 
@@ -840,6 +847,8 @@ data class CommandPayload(
     val delta: Float? = null,
     val repeatMode: FlowSyncRepeatMode? = null,
     val index: Int? = null,
+    val fromIndex: Int? = null,
+    val toIndex: Int? = null,
     val tracks: List<SyncTrackDTO>? = null,
     val startIndex: Int? = null,
     val sourceTitle: String? = null,
@@ -866,6 +875,12 @@ data class CommandPayload(
         fun setRepeat(mode: FlowSyncRepeatMode) = CommandPayload(action = FlowSyncCommandAction.SET_REPEAT, repeatMode = mode)
         fun toggleShuffle() = CommandPayload(action = FlowSyncCommandAction.TOGGLE_SHUFFLE)
         fun playQueueIndex(index: Int) = CommandPayload(action = FlowSyncCommandAction.PLAY_QUEUE_INDEX, index = index)
+        fun removeQueueIndex(index: Int) = CommandPayload(action = FlowSyncCommandAction.REMOVE_QUEUE_INDEX, index = index)
+        fun moveQueueItem(fromIndex: Int, toIndex: Int) = CommandPayload(
+            action = FlowSyncCommandAction.MOVE_QUEUE_ITEM,
+            fromIndex = fromIndex,
+            toIndex = toIndex
+        )
         fun playTrackContext(
             tracks: List<SyncTrackDTO>,
             startIndex: Int,

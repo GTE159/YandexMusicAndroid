@@ -224,6 +224,19 @@ class OfflineDownloadManager @Inject constructor(
                 val nextSrc = if (next.isEmpty()) null else QueueContinuationSource.FavoritesSequential
                 next to nextSrc
             }
+            is QueueContinuationSource.FavoritesFromIndex -> {
+                val (next, newOffset) = likesRepository.loadLikedTracksRangeForPlayback(
+                    startIndex = source.nextOffset,
+                    excludingIds = excludingIds,
+                    batchSize = 50
+                )
+                val nextSrc = if (newOffset <= source.nextOffset && next.isEmpty()) {
+                    null
+                } else {
+                    QueueContinuationSource.FavoritesFromIndex(newOffset)
+                }
+                next to nextSrc
+            }
             QueueContinuationSource.FavoritesShuffled -> {
                 val next = likesRepository.fetchMoreRandomLikedTracksForShuffle(excludingIds, limit = 50)
                 val nextSrc = if (next.isEmpty()) null else QueueContinuationSource.FavoritesShuffled

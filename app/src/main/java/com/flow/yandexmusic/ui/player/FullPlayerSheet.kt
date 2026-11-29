@@ -1,6 +1,7 @@
 package com.flow.yandexmusic.ui.player
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -8,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LaptopMac
+import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -87,7 +90,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
@@ -120,6 +125,7 @@ import com.flow.yandexmusic.ui.components.flowSafeTopPadding
 import com.flow.yandexmusic.ui.components.rememberCoverAccentColor
 import com.flow.yandexmusic.ui.theme.FlowDesignTokens
 import com.flow.yandexmusic.ui.theme.FlowTheme
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -355,6 +361,8 @@ fun FullPlayerSheet(
     )
 
     // Full edge-to-edge screen surface: paints seamlessly behind notch/cutout, status bar, and nav bar
+    // Consume all background taps so clicks never leak through to covered screens (lists, etc.).
+    val rootInteractionSource = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -367,6 +375,11 @@ fun FullPlayerSheet(
                         1.0f to palette.bg
                     )
                 )
+            )
+            .clickable(
+                interactionSource = rootInteractionSource,
+                indication = null,
+                onClick = {}
             )
     ) {
         Column(
@@ -731,21 +744,62 @@ private fun CoverAndControlsTab(
         Spacer(modifier = Modifier.height(14.dp))
 
         // Main Transport Controls
+        var flamePulsed by remember(track.cleanTrackId) { mutableStateOf(false) }
+        var dislikePulsed by remember(track.cleanTrackId) { mutableStateOf(false) }
+        LaunchedEffect(flamePulsed) {
+            if (flamePulsed) {
+                delay(320L)
+                flamePulsed = false
+            }
+        }
+        LaunchedEffect(dislikePulsed) {
+            if (dislikePulsed) {
+                delay(320L)
+                dislikePulsed = false
+            }
+        }
+        val flameScale by animateFloatAsState(
+            targetValue = if (flamePulsed) 1.28f else 1f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+            label = "flameScale"
+        )
+        val dislikeScale by animateFloatAsState(
+            targetValue = if (dislikePulsed) 1.24f else 1f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+            label = "dislikeScale"
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IconButton(
-                onClick = { playbackController.toggleShuffle() },
-                enabled = !isWaveMode
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Shuffle,
-                    contentDescription = "Перемешать",
-                    tint = if (isShuffle) palette.accent else palette.fg40,
-                    modifier = Modifier.size(22.dp)
-                )
+            if (isWaveMode) {
+                IconButton(
+                    onClick = {
+                        dislikePulsed = true
+                        waveSessionController.sendTuningSignal(YMWaveTuningSignal.LESS_LIKE_THIS)
+                    },
+                    modifier = Modifier.scale(dislikeScale)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ThumbDown,
+                        contentDescription = "Не нравится (Волна)",
+                        tint = if (dislikePulsed) FlowDesignTokens.HeartRed else palette.fg60,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else {
+                IconButton(
+                    onClick = { playbackController.toggleShuffle() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Shuffle,
+                        contentDescription = "Перемешать",
+                        tint = if (isShuffle) palette.accent else palette.fg40,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
 
             IconButton(
@@ -803,13 +857,30 @@ private fun CoverAndControlsTab(
                 )
             }
 
-            IconButton(onClick = { playbackController.cycleRepeatMode() }) {
-                Icon(
-                    imageVector = if (repeatMode == FlowRepeatMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
-                    contentDescription = repeatMode.title,
-                    tint = if (repeatMode != FlowRepeatMode.OFF) palette.accent else palette.fg40,
-                    modifier = Modifier.size(22.dp)
-                )
+            if (isWaveMode) {
+                IconButton(
+                    onClick = {
+                        flamePulsed = true
+                        waveSessionController.sendTuningSignal(YMWaveTuningSignal.MORE_LIKE_THIS)
+                    },
+                    modifier = Modifier.scale(flameScale)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.LocalFireDepartment,
+                        contentDescription = "Больше похожего (Огонёк)",
+                        tint = if (flamePulsed) Color(0xFFFF9500) else Color(0xFFFF9500).copy(alpha = 0.85f),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            } else {
+                IconButton(onClick = { playbackController.cycleRepeatMode() }) {
+                    Icon(
+                        imageVector = if (repeatMode == FlowRepeatMode.ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                        contentDescription = repeatMode.title,
+                        tint = if (repeatMode != FlowRepeatMode.OFF) palette.accent else palette.fg40,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
         }
 
@@ -1022,7 +1093,8 @@ private fun LyricsTab(
             }
         }
 
-        Box(modifier = Modifier.weight(1f)) {
+        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+            val containerHeightPx = constraints.maxHeight.toFloat()
             if (isLoading) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = palette.accent)
@@ -1042,17 +1114,21 @@ private fun LyricsTab(
                             manualScrollUntilMs = System.currentTimeMillis() + 4000L
                         }
                     }
-                    LaunchedEffect(activeIdx) {
+                    LaunchedEffect(activeIdx, containerHeightPx) {
                         if (activeIdx != null && System.currentTimeMillis() >= manualScrollUntilMs) {
-                            listState.animateScrollToItem((activeIdx - 2).coerceAtLeast(0))
+                            val targetOffset = -(containerHeightPx * 0.28f).roundToInt()
+                            listState.animateScrollToItem(
+                                index = activeIdx,
+                                scrollOffset = targetOffset
+                            )
                         }
                     }
 
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 28.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        contentPadding = PaddingValues(top = 36.dp, bottom = 72.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         itemsIndexed(lrc.lines, key = { _, line -> line.id }) { idx, line ->
                             val isActive = idx == activeIdx
@@ -1060,23 +1136,43 @@ private fun LyricsTab(
                             val textColor by animateColorAsState(
                                 targetValue = when {
                                     isActive -> palette.fg
-                                    past -> palette.fg40.copy(alpha = 0.55f)
-                                    else -> palette.fg60
+                                    past -> palette.fg40
+                                    else -> palette.fg80
                                 },
-                                animationSpec = tween(250),
+                                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
                                 label = "lyricColor"
+                            )
+                            val lineScale by animateFloatAsState(
+                                targetValue = if (isActive) 1.12f else 0.94f,
+                                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                label = "lyricScale"
+                            )
+                            val lineAlpha by animateFloatAsState(
+                                targetValue = when {
+                                    isActive -> 1f
+                                    past -> 0.44f
+                                    else -> 0.72f
+                                },
+                                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                label = "lyricAlpha"
                             )
                             Text(
                                 text = line.text,
-                                fontSize = if (isActive) 24.sp else 18.sp,
-                                lineHeight = if (isActive) 32.sp else 25.sp,
+                                fontSize = 20.sp,
+                                lineHeight = 28.sp,
                                 fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
                                 color = textColor,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable { onSeekToSeconds(line.time) }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .padding(start = 6.dp, end = 24.dp, top = 5.dp, bottom = 5.dp)
+                                    .graphicsLayer {
+                                        scaleX = lineScale
+                                        scaleY = lineScale
+                                        alpha = lineAlpha
+                                        transformOrigin = TransformOrigin(0f, 0.5f)
+                                    }
                             )
                         }
                     }
@@ -1109,14 +1205,18 @@ private fun LyricsTab(
             }
         }
 
-        // Compact floating playback bar inside Lyrics
+        // Compact floating playback bar inside Lyrics with interactive timeline scrubber
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 6.dp, bottom = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            MiniPlayerProgressHairline(progressTracker = progressTracker)
+            PlaybackSeekSection(
+                progressTracker = progressTracker,
+                fallbackDurationSec = track.durationSeconds,
+                onSeekCommit = onSeekToSeconds
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
@@ -1198,9 +1298,9 @@ private fun WaveTuningTab(
                 shape = RoundedCornerShape(FlowDesignTokens.PillRadius),
                 modifier = Modifier.weight(1f)
             ) {
-                Icon(Icons.Filled.ThumbUp, null, modifier = Modifier.size(16.dp), tint = palette.accent)
+                Icon(Icons.Filled.LocalFireDepartment, null, modifier = Modifier.size(16.dp), tint = Color(0xFFFF9500))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Похожее", fontSize = 12.sp, color = palette.fg)
+                Text("Огонёк", fontSize = 12.sp, color = palette.fg)
             }
             OutlinedButton(
                 onClick = { waveSessionController.sendTuningSignal(YMWaveTuningSignal.LESS_LIKE_THIS) },
@@ -1295,11 +1395,12 @@ private fun QueueTab(
             contentPadding = PaddingValues(vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            itemsIndexed(queue, key = { idx, t -> "${idx}_${t.id}" }) { idx, item ->
+            itemsIndexed(queue, key = { idx, t -> "${t.id}_${idx}" }) { idx, item ->
                 val isCur = idx == currentIndex
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateItem()
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (isCur) palette.surfaceComponentHover else Color.Transparent)
                         .clickable { playbackController.playTrack(idx) }
@@ -1335,24 +1436,24 @@ private fun QueueTab(
                         if (idx > 0) {
                             IconButton(
                                 onClick = { playbackController.moveQueueItem(idx, idx - 1) },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(36.dp)
                             ) {
-                                Icon(Icons.Filled.ArrowUpward, null, tint = palette.fg40, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Filled.ArrowUpward, "Выше в очереди", tint = palette.fg60, modifier = Modifier.size(18.dp))
                             }
                         }
                         if (idx < queue.lastIndex) {
                             IconButton(
                                 onClick = { playbackController.moveQueueItem(idx, idx + 1) },
-                                modifier = Modifier.size(30.dp)
+                                modifier = Modifier.size(36.dp)
                             ) {
-                                Icon(Icons.Filled.ArrowDownward, null, tint = palette.fg40, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Filled.ArrowDownward, "Ниже в очереди", tint = palette.fg60, modifier = Modifier.size(18.dp))
                             }
                         }
                         IconButton(
                             onClick = { playbackController.removeFromQueue(idx) },
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(Icons.Filled.Close, null, tint = palette.fg40, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Filled.Close, "Убрать из очереди", tint = palette.fg60, modifier = Modifier.size(18.dp))
                         }
                     }
                 }

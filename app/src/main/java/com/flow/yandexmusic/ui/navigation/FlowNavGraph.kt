@@ -244,10 +244,17 @@ fun FlowMainShell(
                     startDestination = WaveRoute
                 ) {
                     composable<WaveRoute> {
+                        val waveCurrentTrack by viewModel.playbackController.currentTrack.collectAsStateWithLifecycle()
+                        val waveLikedIds by viewModel.likesRepository.likedTrackIds.collectAsStateWithLifecycle()
+                        val isWaveTrackLiked = waveCurrentTrack?.let {
+                            waveLikedIds.contains(it.cleanTrackId) || waveLikedIds.contains(it.id)
+                        } ?: false
                         MyWaveScreen(
                             playbackController = viewModel.playbackController,
                             waveSessionController = viewModel.waveSessionController,
                             flowSyncCoordinator = viewModel.flowSyncCoordinator,
+                            isCurrentLiked = isWaveTrackLiked,
+                            onToggleLike = { waveCurrentTrack?.let(coordinator::toggleLike) },
                             onOpenSaveWaveSheet = { showSaveWaveSheet = true },
                             onOpenChart = { navController.navigate(ChartRoute) },
                             onOpenSettings = { switchTopTab(SettingsRoute) },
@@ -578,7 +585,8 @@ private fun FlowShellSheetsAndDialogs(
             onDismiss = onDismissEqualizer,
             onUpdate = viewModel.playbackController::updateEqualizer,
             onSelectPreset = viewModel.playbackController::applyEqualizerPreset,
-            onReset = viewModel.playbackController::resetEqualizer
+            onReset = viewModel.playbackController::resetEqualizer,
+            onBandChange = viewModel.playbackController::updateEqualizerBand
         )
     }
 

@@ -40,6 +40,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.ThumbDown
+import com.flow.yandexmusic.domain.model.YMWaveTuningSignal
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -135,6 +140,8 @@ fun MyWaveScreen(
     playbackController: PlaybackController,
     waveSessionController: WaveSessionController,
     flowSyncCoordinator: FlowSyncCoordinator,
+    isCurrentLiked: Boolean = false,
+    onToggleLike: () -> Unit = {},
     onOpenSaveWaveSheet: () -> Unit,
     onOpenChart: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -359,6 +366,30 @@ fun MyWaveScreen(
                                         color = palette.fg
                                     )
                                 }
+                                FlowTonalIconButton(
+                                    icon = Icons.Filled.ThumbDown,
+                                    contentDescription = "Не нравится",
+                                    onClick = { waveSessionController.sendTuningSignal(YMWaveTuningSignal.LESS_LIKE_THIS) },
+                                    size = 30.dp,
+                                    tint = palette.fg80,
+                                    containerColor = palette.surfaceComponentHover
+                                )
+                                FlowTonalIconButton(
+                                    icon = if (isCurrentLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                    contentDescription = "Нравится",
+                                    onClick = onToggleLike,
+                                    size = 30.dp,
+                                    tint = if (isCurrentLiked) FlowDesignTokens.HeartRed else palette.fg80,
+                                    containerColor = if (isCurrentLiked) FlowDesignTokens.HeartRed.copy(alpha = 0.16f) else palette.surfaceComponentHover
+                                )
+                                FlowTonalIconButton(
+                                    icon = Icons.Filled.LocalFireDepartment,
+                                    contentDescription = "Больше похожего (Огонёк)",
+                                    onClick = { waveSessionController.sendTuningSignal(YMWaveTuningSignal.MORE_LIKE_THIS) },
+                                    size = 30.dp,
+                                    tint = Color(0xFFFF9500),
+                                    containerColor = Color(0xFFFF9500).copy(alpha = 0.16f)
+                                )
                                 FlowTonalIconButton(
                                     icon = Icons.Filled.SkipNext,
                                     contentDescription = "Следующий трек",

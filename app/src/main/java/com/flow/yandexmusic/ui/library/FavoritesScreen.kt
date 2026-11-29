@@ -108,13 +108,18 @@ fun FavoritesScreen(
         snapshotFlow {
             listState.layoutInfo.visibleItemsInfo.map { it.index }
         }.collect { visibleIndices ->
-            if (!isLoadingMore && visibleIndices.isNotEmpty()) {
-                val hasVisiblePlaceholder = visibleIndices.any { itemIdx ->
-                    val trackIdx = itemIdx - 1
-                    filteredTracks.getOrNull(trackIdx)?.isPlaceholder == true
-                }
-                if (hasVisiblePlaceholder) {
-                    coordinator.likesRepository.loadMoreLikedTracks(batchSize = 50)
+            if (visibleIndices.isNotEmpty()) {
+                val firstPlaceholderIdx = visibleIndices
+                    .map { it - 1 }
+                    .firstOrNull { idx -> filteredTracks.getOrNull(idx)?.isPlaceholder == true }
+                if (firstPlaceholderIdx != null) {
+                    val targetTrack = filteredTracks[firstPlaceholderIdx]
+                    val realIdx = likedTracks.indexOfFirst { it.cleanTrackId == targetTrack.cleanTrackId }
+                        .let { if (it >= 0) it else firstPlaceholderIdx }
+                    coordinator.likesRepository.loadMoreLikedTracks(
+                        batchSize = 50,
+                        preferredStartIndex = realIdx
+                    )
                 }
             }
         }
@@ -261,20 +266,26 @@ private fun FavoritesTrackItem(
         onToggleSelect = onToggleSelect,
         showAIBadges = showAIBadges,
         onClick = {
-            if (track.isPlaceholder) {
-                scope.launch {
-                    coordinator.likesRepository.fetchTrackImmediately(track.id)?.let { fetched ->
-                        coordinator.playbackController.playSingleTrack(fetched)
+            scope.launch {
+                val slice = coordinator.likesRepository.prepareFavoritesPlaybackSlice(track.id)
+                if (slice != null && slice.tracks.isNotEmpty()) {
+                    coordinator.playbackController.playQueue(
+                        tracks = slice.tracks,
+                        startIndex = slice.startIndex,
+                        enableShuffle = false,
+                        continuation = QueueContinuationSource.FavoritesFromIndex(slice.nextOffset)
+                    )
+                } else {
+                    val fallbackIdx = loadedTracks.indexOfFirst { it.cleanTrackId == cleanId }.coerceAtLeast(0)
+                    if (loadedTracks.isNotEmpty()) {
+                        coordinator.playbackController.playQueue(
+                            tracks = loadedTracks,
+                            startIndex = fallbackIdx,
+                            enableShuffle = false,
+                            continuation = QueueContinuationSource.FavoritesSequential
+                        )
                     }
                 }
-            } else {
-                val targetIdx = loadedTracks.indexOfFirst { it.cleanTrackId == cleanId }.coerceAtLeast(0)
-                coordinator.playbackController.playQueue(
-                    tracks = loadedTracks,
-                    startIndex = targetIdx,
-                    enableShuffle = false,
-                    continuation = QueueContinuationSource.FavoritesSequential
-                )
             }
         },
         onToggleLike = { coordinator.toggleLike(track) },

@@ -10,6 +10,7 @@ import java.io.File
 sealed interface QueueContinuationSource {
     data object None : QueueContinuationSource
     data object FavoritesSequential : QueueContinuationSource
+    data class FavoritesFromIndex(val nextOffset: Int) : QueueContinuationSource
     data object FavoritesShuffled : QueueContinuationSource
     data class Search(val query: String, val nextPage: Int) : QueueContinuationSource
     data class ArtistTracks(val artistId: String, val nextPage: Int) : QueueContinuationSource

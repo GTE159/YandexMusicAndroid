@@ -27,8 +27,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class FavoritesPlaybackSlice(
+    val tracks: List<YMTrack>,
+    val startIndex: Int,
+    val nextOffset: Int
+)
 
 /**
  * Manages "Мне нравится" tracks with O(1) liked lookup, Room persistence scoped by ownerUid,
@@ -72,11 +79,47 @@ class LikesRepository @Inject constructor(
     private var syncGeneration: Long = 0L
     private var activeOwnerUid: String? = null
     private var backgroundPreloadJob: Job? = null
+    private var pendingHydrateStartIndex: Int? = null
+    private val optimisticRemoteLikes = ConcurrentHashMap<String, Pair<Boolean, Long>>()
 
     fun isLiked(trackId: String): Boolean {
         val clean = OfflineTrackID.clean(trackId)
         val set = _likedTrackIds.value
         return set.contains(clean) || set.contains(trackId)
+    }
+
+    fun setOptimisticRemoteLikeState(track: YMTrack, isLiked: Boolean) {
+        val cleanId = track.cleanTrackId
+        if (cleanId.isBlank()) return
+        optimisticRemoteLikes[cleanId] = isLiked to System.currentTimeMillis()
+        applyLikeIdsDelta(track = track, cleanId = cleanId, isLiked = isLiked)
+    }
+
+    fun reconcileRemoteLikeState(track: YMTrack, isLiked: Boolean) {
+        val cleanId = track.cleanTrackId
+        if (cleanId.isBlank()) return
+        val optimistic = optimisticRemoteLikes[cleanId]
+        if (optimistic != null) {
+            val (optLiked, optTs) = optimistic
+            val ageMs = System.currentTimeMillis() - optTs
+            if (ageMs < REMOTE_LIKE_OPTIMISTIC_GRACE_MS && optLiked != isLiked) {
+                return
+            }
+            optimisticRemoteLikes.remove(cleanId)
+        }
+        applyLikeIdsDelta(track = track, cleanId = cleanId, isLiked = isLiked)
+    }
+
+    private fun applyLikeIdsDelta(track: YMTrack, cleanId: String, isLiked: Boolean) {
+        val curIds = _likedTrackIds.value
+        val currentlyLiked = curIds.contains(cleanId) || curIds.contains(track.id)
+        if (currentlyLiked == isLiked) return
+        _likedTrackIds.value = if (isLiked) {
+            curIds + cleanId + track.id
+        } else {
+            curIds.filterNot { OfflineTrackID.clean(it) == cleanId }.toSet()
+        }
+        playbackController.notifyLikeStateChanged(cleanId)
     }
 
     suspend fun syncLikes(uid: String? = null, initialLimit: Int = 50): List<YMTrack> {
@@ -200,70 +243,210 @@ class LikesRepository @Inject constructor(
         }
     }
 
-    suspend fun loadMoreLikedTracks(batchSize: Int = 50) {
-        if (_isLoadingMore.value) return
+    suspend fun loadMoreLikedTracks(batchSize: Int = 50, preferredStartIndex: Int = 0) {
+        if (_isLoadingMore.value) {
+            pendingHydrateStartIndex = preferredStartIndex
+            return
+        }
         val itemsSnapshot = stateMutex.withLock { allLikedItems.toList() }
         if (itemsSnapshot.isEmpty()) return
 
-        val gen = syncGeneration
-        val currentList = _likedTracks.value.toMutableList()
-        val indicesToHydrate = ArrayList<Int>(batchSize)
-        val idsToFetch = ArrayList<String>(batchSize)
+        var requestedStart: Int? = preferredStartIndex
+        while (requestedStart != null) {
+            val startTarget = requestedStart
+            requestedStart = null
+            val gen = syncGeneration
+            val currentList = _likedTracks.value
+            if (currentList.isEmpty()) return
 
-        for (i in currentList.indices) {
-            if (indicesToHydrate.size >= batchSize) break
-            val t = currentList[i]
-            if (t.isPlaceholder && !t.isSpacer) {
-                val clean = t.cleanTrackId
-                if (!unresolvableCleanIds.contains(clean) && !inFlightBatches.contains(i)) {
-                    indicesToHydrate.add(i)
-                    idsToFetch.add(t.id)
-                }
-            }
-        }
+            val clampedStart = startTarget.coerceIn(0, currentList.lastIndex)
+            val indicesToHydrate = ArrayList<Int>(batchSize)
+            val idsToFetch = ArrayList<String>(batchSize)
 
-        if (idsToFetch.isEmpty()) {
-            _hasMoreLikes.value = false
-            return
-        }
-
-        _isLoadingMore.value = true
-        inFlightBatches.addAll(indicesToHydrate)
-        try {
-            val fetched = networkClient.fetchTracks(idsToFetch.map { OfflineTrackID.clean(it) })
-            if (syncGeneration != gen) return
-
-            val byClean = fetched.associateBy { it.cleanTrackId }
-            val updatedList = _likedTracks.value.toMutableList()
-            val owner = activeOwnerUid
-
-            for (idx in indicesToHydrate) {
-                if (idx !in updatedList.indices) continue
-                val placeholder = updatedList[idx]
-                val clean = placeholder.cleanTrackId
-                val resolved = byClean[clean]
-                if (resolved != null) {
-                    updatedList[idx] = resolved
-                    if (owner != null) {
-                        val serialized = json.encodeToString(YMTrack.serializer(), resolved)
-                        scope.launch(Dispatchers.IO) {
-                            likedTrackDao.updateHydratedTrack(owner, clean, serialized)
+            fun collectRange(range: IntProgression) {
+                for (i in range) {
+                    if (indicesToHydrate.size >= batchSize) break
+                    val t = currentList[i]
+                    if (t.isPlaceholder && !t.isSpacer) {
+                        val clean = t.cleanTrackId
+                        if (!unresolvableCleanIds.contains(clean) && !inFlightBatches.contains(i)) {
+                            indicesToHydrate.add(i)
+                            idsToFetch.add(t.id)
                         }
                     }
-                } else {
-                    unresolvableCleanIds.add(clean)
-                    updatedList[idx] = YMTrack(id = placeholder.id, title = "Недоступный трек", available = false)
                 }
             }
 
-            _likedTracks.value = updatedList
-            nextCursor = maxOf(nextCursor, (indicesToHydrate.maxOrNull() ?: 0) + 1)
-            recomputeHasMore()
-        } catch (_: Throwable) {
-        } finally {
-            inFlightBatches.removeAll(indicesToHydrate.toSet())
-            _isLoadingMore.value = false
+            collectRange(clampedStart..currentList.lastIndex)
+            if (indicesToHydrate.size < batchSize && clampedStart > 0) {
+                collectRange(0 until clampedStart)
+            }
+
+            if (idsToFetch.isEmpty()) {
+                _hasMoreLikes.value = false
+                return
+            }
+
+            _isLoadingMore.value = true
+            inFlightBatches.addAll(indicesToHydrate)
+            try {
+                val fetched = networkClient.fetchTracks(idsToFetch.map { OfflineTrackID.clean(it) })
+                if (syncGeneration != gen) return
+
+                val byClean = fetched.associateBy { it.cleanTrackId }
+                val updatedList = _likedTracks.value.toMutableList()
+                val owner = activeOwnerUid
+
+                for (idx in indicesToHydrate) {
+                    if (idx !in updatedList.indices) continue
+                    val placeholder = updatedList[idx]
+                    val clean = placeholder.cleanTrackId
+                    val resolved = byClean[clean]
+                    if (resolved != null) {
+                        updatedList[idx] = resolved
+                        if (owner != null) {
+                            val serialized = json.encodeToString(YMTrack.serializer(), resolved)
+                            scope.launch(Dispatchers.IO) {
+                                likedTrackDao.updateHydratedTrack(owner, clean, serialized)
+                            }
+                        }
+                    } else {
+                        unresolvableCleanIds.add(clean)
+                        updatedList[idx] = YMTrack(id = placeholder.id, title = "Недоступный трек", available = false)
+                    }
+                }
+
+                _likedTracks.value = updatedList
+                nextCursor = maxOf(nextCursor, (indicesToHydrate.maxOrNull() ?: 0) + 1)
+                recomputeHasMore()
+            } catch (_: Throwable) {
+            } finally {
+                inFlightBatches.removeAll(indicesToHydrate.toSet())
+                _isLoadingMore.value = false
+            }
+
+            val pending = pendingHydrateStartIndex
+            pendingHydrateStartIndex = null
+            if (pending != null && syncGeneration == gen) {
+                requestedStart = pending
+            }
         }
+    }
+
+    suspend fun prepareFavoritesPlaybackSlice(
+        trackId: String,
+        backCount: Int = 15,
+        aheadCount: Int = 50
+    ): FavoritesPlaybackSlice? {
+        val cleanTarget = OfflineTrackID.clean(trackId)
+        val snapshot = _likedTracks.value
+        val anchorIdx = snapshot.indexOfFirst { it.cleanTrackId == cleanTarget }.let {
+            if (it >= 0) it else 0
+        }
+        if (snapshot.isEmpty()) {
+            val single = fetchTrackImmediately(trackId) ?: return null
+            return FavoritesPlaybackSlice(tracks = listOf(single), startIndex = 0, nextOffset = 1)
+        }
+
+        val sliceStart = (anchorIdx - backCount).coerceAtLeast(0)
+        val sliceEnd = (anchorIdx + aheadCount).coerceAtMost(snapshot.size)
+        hydrateSliceIndices(sliceStart until sliceEnd)
+
+        val refreshed = _likedTracks.value
+        val playable = ArrayList<YMTrack>(sliceEnd - sliceStart)
+        var targetRelativeIdx = -1
+        for (i in sliceStart until minOf(sliceEnd, refreshed.size)) {
+            val item = refreshed[i]
+            if (!item.isPlaceholder && !item.isSpacer && item.available != false) {
+                if (item.cleanTrackId == cleanTarget && targetRelativeIdx == -1) {
+                    targetRelativeIdx = playable.size
+                }
+                playable.add(item)
+            }
+        }
+
+        if (targetRelativeIdx == -1) {
+            val immediate = fetchTrackImmediately(trackId) ?: return null
+            playable.add(0, immediate)
+            targetRelativeIdx = 0
+        }
+        return FavoritesPlaybackSlice(
+            tracks = playable,
+            startIndex = targetRelativeIdx,
+            nextOffset = sliceEnd
+        )
+    }
+
+    suspend fun loadLikedTracksRangeForPlayback(
+        startIndex: Int,
+        excludingIds: Set<String>,
+        batchSize: Int = 50
+    ): Pair<List<YMTrack>, Int> {
+        val current = _likedTracks.value
+        if (current.isEmpty() || startIndex >= current.size) {
+            return emptyList<YMTrack>() to current.size
+        }
+        val clampedStart = startIndex.coerceAtLeast(0)
+        val sliceEnd = (clampedStart + batchSize).coerceAtMost(current.size)
+        hydrateSliceIndices(clampedStart until sliceEnd)
+
+        val refreshed = _likedTracks.value
+        val result = ArrayList<YMTrack>(sliceEnd - clampedStart)
+        for (i in clampedStart until minOf(sliceEnd, refreshed.size)) {
+            val t = refreshed[i]
+            if (!t.isPlaceholder && !t.isSpacer && t.available != false &&
+                !excludingIds.contains(t.id) && !excludingIds.contains(t.cleanTrackId)
+            ) {
+                result.add(t)
+            }
+        }
+        return result to sliceEnd
+    }
+
+    private suspend fun hydrateSliceIndices(range: IntRange) {
+        val snapshot = _likedTracks.value
+        val missingIndices = ArrayList<Int>()
+        val missingIds = ArrayList<String>()
+        for (i in range) {
+            if (i !in snapshot.indices) continue
+            val t = snapshot[i]
+            if (t.isPlaceholder && !t.isSpacer && !unresolvableCleanIds.contains(t.cleanTrackId)) {
+                missingIndices.add(i)
+                missingIds.add(t.cleanTrackId)
+            }
+        }
+        if (missingIds.isEmpty()) return
+
+        val gen = syncGeneration
+        val fetched = ArrayList<YMTrack>(missingIds.size)
+        for (chunk in missingIds.chunked(50)) {
+            runCatching { networkClient.fetchTracks(chunk) }.getOrNull()?.let { fetched.addAll(it) }
+        }
+        if (syncGeneration != gen) return
+
+        val byClean = fetched.associateBy { it.cleanTrackId }
+        val updated = _likedTracks.value.toMutableList()
+        val owner = activeOwnerUid
+        for (idx in missingIndices) {
+            if (idx !in updated.indices) continue
+            val placeholder = updated[idx]
+            val clean = placeholder.cleanTrackId
+            val resolved = byClean[clean]
+            if (resolved != null) {
+                updated[idx] = resolved
+                if (owner != null) {
+                    val serialized = json.encodeToString(YMTrack.serializer(), resolved)
+                    scope.launch(Dispatchers.IO) {
+                        likedTrackDao.updateHydratedTrack(owner, clean, serialized)
+                    }
+                }
+            } else {
+                unresolvableCleanIds.add(clean)
+                updated[idx] = YMTrack(id = placeholder.id, title = "Недоступный трек", available = false)
+            }
+        }
+        _likedTracks.value = updated
+        recomputeHasMore()
     }
 
     suspend fun fetchTrackImmediately(trackId: String): YMTrack? {
@@ -523,5 +706,9 @@ class LikesRepository @Inject constructor(
 
     private fun recomputeHasMore() {
         _hasMoreLikes.value = _likedTracks.value.any { it.isPlaceholder && !unresolvableCleanIds.contains(it.cleanTrackId) }
+    }
+
+    companion object {
+        private const val REMOTE_LIKE_OPTIMISTIC_GRACE_MS = 3_000L
     }
 }
