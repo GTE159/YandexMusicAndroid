@@ -1,5 +1,7 @@
 package com.flow.yandexmusic.data.rotor
 
+import android.content.Context
+import android.os.PowerManager
 import com.flow.yandexmusic.audio.state.PlaybackController
 import com.flow.yandexmusic.audio.state.PlaybackWaveDelegate
 import com.flow.yandexmusic.data.auth.AuthService
@@ -20,11 +22,13 @@ import com.flow.yandexmusic.sync.CommandPayload
 import com.flow.yandexmusic.sync.RotorSyncDTO
 import com.flow.yandexmusic.sync.WaveContextDTO
 import com.flow.yandexmusic.sync.WaveTuningSignalDTO
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +42,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class WaveSessionController @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val rotorService: RotorService,
     private val savedWavePresetStore: SavedWavePresetStore,
     private val diagnosticsStore: RotorDiagnosticsStore,
@@ -358,30 +363,66 @@ class WaveSessionController @Inject constructor(
         if (fetchMoreJob?.isActive == true) return
 
         val gen = waveGeneration
-        val context = playbackController.activeWaveContext.value
+        val waveContext = playbackController.activeWaveContext.value
         val vibe = playbackController.activeWaveVibe.value
         val queueIds = playbackController.queue.value.map { it.cleanTrackId }
         val excludedSet = tasteTracker.excludedTrackIds().toSet()
 
         _isFetchingTracks.value = true
         fetchMoreJob = scope.launch {
-            try {
-                val res = rotorService.fetchNextWaveTracks(
-                    context = context,
-                    vibe = vibe,
-                    queueTrackIds = queueIds,
-                    excludedTrackIds = excludedSet
-                )
-                if (waveGeneration != gen) return@launch
-                if (res.tracks.isNotEmpty()) {
-                    val existing = playbackController.queue.value.map { it.cleanTrackId }.toSet()
-                    val fresh = res.tracks.filter { !existing.contains(it.cleanTrackId) }
-                    playbackController.appendToQueue(fresh.ifEmpty { res.tracks })
+            val wakeLock = runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "flow:wave_fetch")?.apply {
+                    setReferenceCounted(false)
+                    acquire(15_000L)
                 }
-            } catch (_: CancellationException) {
-            } catch (t: Throwable) {
-                _waveError.value = "Не удалось догрузить волну: ${t.message ?: t::class.java.simpleName}"
+            }.getOrNull()
+            try {
+                val retryDelaysMs = longArrayOf(1_500L, 3_000L)
+                var attempt = 0
+                while (true) {
+                    try {
+                        val res = rotorService.fetchNextWaveTracks(
+                            context = waveContext,
+                            vibe = vibe,
+                            queueTrackIds = queueIds,
+                            excludedTrackIds = excludedSet
+                        )
+                        if (waveGeneration != gen) return@launch
+                        if (res.tracks.isNotEmpty()) {
+                            val existing = playbackController.queue.value.map { it.cleanTrackId }.toSet()
+                            val fresh = res.tracks.filter { !existing.contains(it.cleanTrackId) }
+                            playbackController.appendToQueue(fresh.ifEmpty { res.tracks })
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        val isRecoverable = t !is YMAPIException.Unauthorized && (
+                            t is java.io.IOException ||
+                                t.cause is java.io.IOException ||
+                                (t is YMAPIException.HttpError && (t.statusCode == 429 || t.statusCode >= 500))
+                            )
+                        if (isRecoverable &&
+                            playbackController.isPendingWaveAdvance &&
+                            attempt < retryDelaysMs.size &&
+                            waveGeneration == gen
+                        ) {
+                            delay(retryDelaysMs[attempt++])
+                            continue
+                        }
+                        if (waveGeneration == gen) {
+                            _waveError.value = "Не удалось догрузить волну: ${t.message ?: t::class.java.simpleName}"
+                        }
+                        break
+                    }
+                }
             } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
+                    }
+                }
                 if (waveGeneration == gen) {
                     _isFetchingTracks.value = false
                 }

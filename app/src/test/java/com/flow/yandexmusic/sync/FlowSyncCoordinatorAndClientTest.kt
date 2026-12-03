@@ -92,6 +92,18 @@ class FlowSyncCoordinatorAndClientTest {
             "mac-1",
             FlowSyncCoordinator.resolveReconnectOwner(localPlayingNewer, remotePlayingNewer, "android-1", "mac-1")
         )
+
+        // Deterministic tie-breaker when timestamps are equal: min(localDeviceId, remoteDeviceId)
+        val tiedLocal = PlaybackStateSnapshot.empty("mac-1").copy(isPlaying = true, lastPlayActionAtMs = 5_000L)
+        val tiedRemote = PlaybackStateSnapshot.empty("android-1").copy(isPlaying = true, lastPlayActionAtMs = 5_000L)
+        assertEquals(
+            "android-1",
+            FlowSyncCoordinator.resolveReconnectOwner(tiedLocal, tiedRemote, "mac-1", "android-1")
+        )
+        assertEquals(
+            "android-1",
+            FlowSyncCoordinator.resolveReconnectOwner(tiedRemote, tiedLocal, "android-1", "mac-1")
+        )
     }
 
     @Test

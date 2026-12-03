@@ -30,9 +30,11 @@ import com.flow.yandexmusic.domain.model.YMTrackSupplement
 import com.flow.yandexmusic.domain.model.rfc3986Encode
 import com.flow.yandexmusic.domain.model.selectBestAudioDownloadInfo
 import com.flow.yandexmusic.domain.model.selectDownloadInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -155,6 +157,9 @@ class YMNetworkClient(
 
     private val lyricsCacheMutex = Mutex()
     private val lyricsLrcCache = LinkedHashMap<String, YMSyncedLyrics>(16, 0.75f, true)
+
+    @Volatile
+    var peerLyricsFallback: (suspend (cleanTrackId: String, wantLrc: Boolean) -> String?)? = null
 
     fun setTokenImmediate(newToken: String?) {
         tokenHolder.set(newToken)
@@ -350,8 +355,28 @@ class YMNetworkClient(
 
     private data class FileInfoAttemptResult(
         val info: YMDownloadInfo?,
-        val isUnauthorized: Boolean
+        val isUnauthorized: Boolean,
+        val error: Throwable? = null
     )
+
+    private fun isRecoverableNetworkOrServerError(error: Throwable?): Boolean {
+        if (error == null) return false
+        if (error is java.io.IOException || error.cause is java.io.IOException) return true
+        if (error is YMAPIException.HttpError) {
+            return error.statusCode == 429 || error.statusCode >= 500
+        }
+        return false
+    }
+
+    private fun pickMoreRelevantError(a: Throwable?, b: Throwable?): Throwable? {
+        if (a == null) return b
+        if (b == null) return a
+        if (a is YMAPIException.Unauthorized) return a
+        if (b is YMAPIException.Unauthorized) return b
+        if (isRecoverableNetworkOrServerError(a)) return a
+        if (isRecoverableNetworkOrServerError(b)) return b
+        return b
+    }
 
     private suspend fun fetchFileInfoStream(
         trackId: String,
@@ -397,7 +422,13 @@ class YMNetworkClient(
                 headers = headers,
                 noCache = true
             )
-            if (statusCode !in 200..299) return FileInfoAttemptResult(null, false)
+            if (statusCode !in 200..299) {
+                return FileInfoAttemptResult(
+                    info = null,
+                    isUnauthorized = false,
+                    error = YMAPIException.HttpError(statusCode, "")
+                )
+            }
             val text = data.toString(Charsets.UTF_8)
             val payload: YMFileInfoPayload? = runCatching {
                 json.decodeFromString(YMResponse.serializer(YMFileInfoPayload.serializer()), text).result
@@ -439,12 +470,15 @@ class YMNetworkClient(
                     direct = true,
                     lossless = isLossless
                 ),
-                isUnauthorized = false
+                isUnauthorized = false,
+                error = null
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: YMAPIException.Unauthorized) {
-            FileInfoAttemptResult(null, true)
-        } catch (_: Exception) {
-            FileInfoAttemptResult(null, false)
+            FileInfoAttemptResult(null, isUnauthorized = true, error = YMAPIException.Unauthorized)
+        } catch (e: Exception) {
+            FileInfoAttemptResult(null, isUnauthorized = false, error = e)
         }
     }
 
@@ -453,7 +487,7 @@ class YMNetworkClient(
         quality: String = "lossless",
         codecs: String,
         expectedBitrateHint: Int? = null
-    ): YMDownloadInfo? {
+    ): FileInfoAttemptResult {
         val desktop = fetchFileInfoStream(
             trackId = trackId,
             quality = quality,
@@ -461,15 +495,21 @@ class YMNetworkClient(
             expectedBitrateHint = expectedBitrateHint,
             useDesktopClient = true
         )
-        if (desktop.info != null) return desktop.info
-        if (desktop.isUnauthorized) return null
-        return fetchFileInfoStream(
+        if (desktop.info != null) return desktop
+        if (desktop.isUnauthorized) return desktop
+        val mobile = fetchFileInfoStream(
             trackId = trackId,
             quality = quality,
             codecs = codecs,
             expectedBitrateHint = expectedBitrateHint,
             useDesktopClient = false
-        ).info
+        )
+        if (mobile.info != null) return mobile
+        return FileInfoAttemptResult(
+            info = null,
+            isUnauthorized = mobile.isUnauthorized || desktop.isUnauthorized,
+            error = pickMoreRelevantError(desktop.error, mobile.error)
+        )
     }
 
     suspend fun resolveAudioStream(
@@ -478,6 +518,24 @@ class YMNetworkClient(
         codecPreference: YMAudioCodecPreference = YMAudioCodecPreference.ANY,
         specificInfo: YMDownloadInfo? = null,
         forceRefresh: Boolean = false
+    ): YMResolvedAudioStream {
+        return resolveAudioStreamInternal(
+            trackId = trackId,
+            preset = preset,
+            codecPreference = codecPreference,
+            specificInfo = specificInfo,
+            forceRefresh = forceRefresh,
+            internalRetryDone = false
+        )
+    }
+
+    private suspend fun resolveAudioStreamInternal(
+        trackId: String,
+        preset: YMAudioQualityPreset,
+        codecPreference: YMAudioCodecPreference,
+        specificInfo: YMDownloadInfo?,
+        forceRefresh: Boolean,
+        internalRetryDone: Boolean
     ): YMResolvedAudioStream {
         val cleanTrackId = OfflineTrackID.clean(trackId)
         if (forceRefresh) {
@@ -498,7 +556,7 @@ class YMNetworkClient(
             null
         }
 
-        var catalogError: Throwable? = null
+        var lastRelevantError: Throwable? = null
         val allOptions: List<YMDownloadInfo> = if (cachedInfos != null) {
             cachedInfos
         } else {
@@ -507,6 +565,8 @@ class YMNetworkClient(
                     try {
                         val rawCatalog = getDownloadInfo(cleanTrackId)
                         rawCatalog.filter { !it.codec.lowercase().contains("flac") } to null
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (t: Throwable) {
                         emptyList<YMDownloadInfo>() to t
                     }
@@ -519,39 +579,39 @@ class YMNetworkClient(
                         expectedBitrateHint = 1000
                     )
                 }
-                val mp3Deferred = async {
-                    fetchFileInfoStreamWithFallback(
-                        trackId = cleanTrackId,
-                        quality = "lossless",
-                        codecs = "mp3",
-                        expectedBitrateHint = 320
-                    )
-                }
-                val aacDeferred = async {
-                    fetchFileInfoStreamWithFallback(
-                        trackId = cleanTrackId,
-                        quality = "lossless",
-                        codecs = "aac,aac-mp4",
-                        expectedBitrateHint = 256
-                    )
-                }
-                val heAacDeferred = async {
-                    fetchFileInfoStreamWithFallback(
-                        trackId = cleanTrackId,
-                        quality = "lossless",
-                        codecs = "he-aac,he-aac-mp4",
-                        expectedBitrateHint = 64
-                    )
-                }
 
                 val catalogResult = catalogDeferred.await()
-                catalogError = catalogResult.second
-                val candidates = ArrayList<YMDownloadInfo>(12)
-                flacDeferred.await()?.let(candidates::add)
-                mp3Deferred.await()?.let(candidates::add)
-                aacDeferred.await()?.let(candidates::add)
-                heAacDeferred.await()?.let(candidates::add)
+                val flacResult = flacDeferred.await()
+                val catalogError = catalogResult.second
+                lastRelevantError = pickMoreRelevantError(catalogError, flacResult.error)
+
+                val candidates = ArrayList<YMDownloadInfo>(8)
+                flacResult.info?.let(candidates::add)
                 candidates.addAll(catalogResult.first)
+
+                val fallbackSpecs = determineFallbackFileInfoSpecs(
+                    candidates = candidates,
+                    catalogError = catalogError,
+                    preset = preset,
+                    codecPreference = codecPreference,
+                    specificInfo = specificInfo
+                )
+                if (fallbackSpecs.isNotEmpty()) {
+                    val extraResults = fallbackSpecs.map { (codecs, hint) ->
+                        async {
+                            fetchFileInfoStreamWithFallback(
+                                trackId = cleanTrackId,
+                                quality = "lossless",
+                                codecs = codecs,
+                                expectedBitrateHint = hint
+                            )
+                        }
+                    }.map { it.await() }
+                    for (res in extraResults) {
+                        res.info?.let(candidates::add)
+                        lastRelevantError = pickMoreRelevantError(lastRelevantError, res.error)
+                    }
+                }
                 candidates
             }
 
@@ -604,12 +664,13 @@ class YMNetworkClient(
             specificInfo != null -> {
                 allOptions.firstOrNull { it.matchesVariant(specificInfo) }
                     ?: if (specificInfo.isDirectCdnStream && !forceRefresh) {
-                        return resolveAudioStream(
+                        return resolveAudioStreamInternal(
                             trackId = trackId,
                             preset = preset,
                             codecPreference = codecPreference,
                             specificInfo = specificInfo,
-                            forceRefresh = true
+                            forceRefresh = true,
+                            internalRetryDone = internalRetryDone
                         )
                     } else {
                         specificInfo
@@ -618,8 +679,23 @@ class YMNetworkClient(
             else -> allOptions.selectDownloadInfo(preset = preset, codecPreference = codecPreference)
                 ?: allOptions.selectBestAudioDownloadInfo()
                 ?: run {
-                    if (catalogError is YMAPIException.Unauthorized) {
+                    val err = lastRelevantError
+                    if (err is YMAPIException.Unauthorized) {
                         throw YMAPIException.Unauthorized
+                    }
+                    if (forceRefresh && !internalRetryDone && isRecoverableNetworkOrServerError(err)) {
+                        delay(400L)
+                        return resolveAudioStreamInternal(
+                            trackId = trackId,
+                            preset = preset,
+                            codecPreference = codecPreference,
+                            specificInfo = specificInfo,
+                            forceRefresh = true,
+                            internalRetryDone = true
+                        )
+                    }
+                    if (isRecoverableNetworkOrServerError(err) && err != null) {
+                        throw err
                     }
                     throw YMAPIException.DecodingError("No suitable audio stream found for track $trackId")
                 }
@@ -638,6 +714,76 @@ class YMNetworkClient(
             downloadInfo = selected,
             allAvailableInfos = allOptions
         )
+    }
+
+    private fun determineFallbackFileInfoSpecs(
+        candidates: List<YMDownloadInfo>,
+        catalogError: Throwable?,
+        preset: YMAudioQualityPreset,
+        codecPreference: YMAudioCodecPreference,
+        specificInfo: YMDownloadInfo?
+    ): List<Pair<String, Int>> {
+        val specs = LinkedHashMap<String, Int>()
+
+        if (specificInfo != null) {
+            val hasDirectMatch = candidates.any {
+                it.matchesVariant(specificInfo) && (!specificInfo.isDirectCdnStream || it.isDirectCdnStream)
+            }
+            if (!hasDirectMatch && !specificInfo.isLossless) {
+                val c = specificInfo.codec.lowercase()
+                when {
+                    c.contains("mp3") -> specs["mp3"] = 320
+                    c.contains("he-aac") -> specs["he-aac,he-aac-mp4"] = 64
+                    c.contains("aac") -> specs["aac,aac-mp4"] = 256
+                    else -> {
+                        specs["mp3"] = 320
+                        specs["aac,aac-mp4"] = 256
+                    }
+                }
+            }
+            return specs.entries.map { it.key to it.value }
+        }
+
+        val nonLossless = candidates.filter { !it.isLossless }
+        if (catalogError != null || nonLossless.isEmpty()) {
+            specs["mp3"] = 320
+            specs["aac,aac-mp4"] = 256
+            if (preset == YMAudioQualityPreset.LOW_64 || codecPreference == YMAudioCodecPreference.HE_AAC) {
+                specs["he-aac,he-aac-mp4"] = 64
+            }
+        } else {
+            when (codecPreference) {
+                YMAudioCodecPreference.MP3 -> {
+                    if (nonLossless.none { it.codec.lowercase().contains("mp3") }) {
+                        specs["mp3"] = 320
+                    }
+                }
+                YMAudioCodecPreference.AAC -> {
+                    if (nonLossless.none { val c = it.codec.lowercase(); c.contains("aac") && !c.contains("he-aac") }) {
+                        specs["aac,aac-mp4"] = 256
+                    }
+                }
+                YMAudioCodecPreference.HE_AAC -> {
+                    if (nonLossless.none { val c = it.codec.lowercase(); c.contains("he-aac") || c.contains("aac-mp4") }) {
+                        specs["he-aac,he-aac-mp4"] = 64
+                    }
+                }
+                YMAudioCodecPreference.FLAC,
+                YMAudioCodecPreference.ANY -> Unit
+            }
+            if (preset == YMAudioQualityPreset.HIGH_320 &&
+                codecPreference == YMAudioCodecPreference.ANY &&
+                nonLossless.none { it.bitrateInKbps >= 320 }
+            ) {
+                specs["mp3"] = 320
+            } else if (preset == YMAudioQualityPreset.LOW_64 &&
+                codecPreference == YMAudioCodecPreference.ANY &&
+                nonLossless.none { it.bitrateInKbps <= 96 }
+            ) {
+                specs["he-aac,he-aac-mp4"] = 64
+            }
+        }
+        return specs.entries.map { it.key to it.value }
     }
 
     // MARK: - Tracks & AI Credits
@@ -903,7 +1049,10 @@ class YMNetworkClient(
         return response.chart?.tracks ?: emptyList()
     }
 
-    suspend fun fetchTrackSupplement(trackId: String): YMTrackSupplement {
+    suspend fun fetchTrackSupplement(
+        trackId: String,
+        allowPeerFallback: Boolean = true
+    ): YMTrackSupplement {
         val numericId = OfflineTrackID.clean(trackId)
         return try {
             request(endpoint = "/tracks/${escapePath(trackId)}/supplement")
@@ -915,12 +1064,27 @@ class YMNetworkClient(
                     lyrics = YMLyrics(lyrics = offlinePlain, fullLyrics = offlinePlain)
                 )
             } else {
-                throw e
+                val peerPlain = if (allowPeerFallback) {
+                    runCatching { peerLyricsFallback?.invoke(numericId, false) }.getOrNull()
+                } else {
+                    null
+                }
+                if (!peerPlain.isNullOrEmpty()) {
+                    YMTrackSupplement(
+                        id = numericId,
+                        lyrics = YMLyrics(lyrics = peerPlain, fullLyrics = peerPlain)
+                    )
+                } else {
+                    throw e
+                }
             }
         }
     }
 
-    suspend fun fetchTrackLyricsRawLRC(trackId: String): String? {
+    suspend fun fetchTrackLyricsRawLRC(
+        trackId: String,
+        allowPeerFallback: Boolean = true
+    ): String? {
         val numericId = OfflineTrackID.clean(trackId)
         val timestamp = System.currentTimeMillis() / 1000L
         val sign = YMAudioURLSigner.computeLyricsSign(trackId = numericId, timestamp = timestamp)
@@ -985,7 +1149,9 @@ class YMNetworkClient(
             cacheSyncedLyrics(offlineLrc, numericId)?.let { return it }
         }
 
-        val rawLrc = fetchTrackLyricsRawLRC(numericId) ?: return null
+        val rawLrc = fetchTrackLyricsRawLRC(numericId, allowPeerFallback = false)
+            ?: runCatching { peerLyricsFallback?.invoke(numericId, true) }.getOrNull()
+            ?: return null
         return cacheSyncedLyrics(rawLrc, numericId)
     }
 

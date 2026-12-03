@@ -4,8 +4,11 @@ import android.content.Context
 import androidx.compose.runtime.staticCompositionLocalOf
 import coil3.ImageLoader
 import coil3.disk.DiskCache
+import coil3.intercept.Interceptor
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.ErrorResult
+import coil3.request.ImageResult
 import coil3.request.crossfade
 import com.flow.yandexmusic.data.local.SettingsDataStore
 import com.flow.yandexmusic.data.offline.OfflineStorageStore
@@ -24,6 +27,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 val LocalFlowImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
+val LocalFlowImagePipeline = staticCompositionLocalOf<FlowImagePipeline?> { null }
 val LocalOfflineStorageStore = staticCompositionLocalOf<OfflineStorageStore?> { null }
 
 /**
@@ -42,6 +46,19 @@ class FlowImagePipeline @Inject constructor(
     private var activeLimitMb: Int = 32
     private val _imageLoader = MutableStateFlow(buildLoader(32))
     val imageLoader: StateFlow<ImageLoader> = _imageLoader.asStateFlow()
+
+    @Volatile
+    var peerCoverFallback: (suspend (coverUrl: String) -> File?)? = null
+
+    @Volatile
+    var peerCoverFileResolver: ((coverUri: String?, offlineTrackId: String?) -> File?)? = null
+
+    private val _peerCoverRevision = MutableStateFlow(0)
+    val peerCoverRevision: StateFlow<Int> = _peerCoverRevision.asStateFlow()
+
+    fun notifyPeerCoverUpdated() {
+        _peerCoverRevision.value += 1
+    }
 
     init {
         scope.launch {
@@ -69,6 +86,7 @@ class FlowImagePipeline @Inject constructor(
         val cacheDir = File(context.cacheDir, "ym_coil_images")
         return ImageLoader.Builder(context)
             .components {
+                add(PeerCoverFallbackInterceptor())
                 add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
             }
             .memoryCache {
@@ -83,5 +101,27 @@ class FlowImagePipeline @Inject constructor(
                     .build()
             }
             .build()
+    }
+
+    private inner class PeerCoverFallbackInterceptor : Interceptor {
+        override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+            val result = chain.proceed()
+            if (result !is ErrorResult) return result
+            val url = chain.request.data as? String ?: return result
+            if (!url.contains("avatars.yandex.net", ignoreCase = true) &&
+                !url.contains("avatars.mds.yandex.net", ignoreCase = true)
+            ) {
+                return result
+            }
+            val fallback = peerCoverFallback ?: return result
+            val localFile = runCatching { fallback(url) }.getOrNull() ?: return result
+            if (!localFile.exists() || localFile.length() == 0L) return result
+            notifyPeerCoverUpdated()
+            return chain.withRequest(
+                chain.request.newBuilder()
+                    .data(localFile)
+                    .build()
+            ).proceed()
+        }
     }
 }

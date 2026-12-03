@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +80,7 @@ import com.flow.yandexmusic.audio.state.PlaybackController
 import com.flow.yandexmusic.data.local.FlowUserSettings
 import com.flow.yandexmusic.data.local.SettingsDataStore
 import com.flow.yandexmusic.sync.AudioTransportKindDTO
+import com.flow.yandexmusic.sync.FlowSyncChannelKind
 import com.flow.yandexmusic.sync.FlowSyncCoordinator
 import com.flow.yandexmusic.sync.FlowSyncHandoffState
 import com.flow.yandexmusic.sync.HeadphoneMode
@@ -275,6 +279,7 @@ fun FlowSyncDeviceSwitcherSheet(
     val pairedPeers by flowSyncCoordinator.pairedPeers.collectAsStateWithLifecycle()
     val handoffState by flowSyncCoordinator.handoffState.collectAsStateWithLifecycle()
     val rttMs by flowSyncCoordinator.rttMs.collectAsStateWithLifecycle()
+    val connectionDetails by flowSyncCoordinator.connectionDetails.collectAsStateWithLifecycle()
     val remoteOutput by playbackController.remoteOutputInfo.collectAsStateWithLifecycle()
     val remoteVolume by playbackController.remoteVolume.collectAsStateWithLifecycle()
     val isRemoteVolumeFixed by playbackController.isRemoteVolumeFixed.collectAsStateWithLifecycle()
@@ -319,25 +324,79 @@ fun FlowSyncDeviceSwitcherSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         text = "Устройство воспроизведения",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.fg
                     )
-                    Text(
-                        text = if (connectedPeer != null) {
-                            "FlowSync · ${connectedPeer!!.peerName} · ${rttMs.roundToInt()} мс"
-                        } else if (pairedPeers.isNotEmpty()) {
-                            "Сопряжённый Mac: ${pairedPeers.first().peerName}"
-                        } else {
-                            "Нет сопряжённого Mac"
-                        },
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = if (connectedPeer != null) palette.accent else palette.fg60
-                    )
+                    if (connectedPeer != null) {
+                        val isBle = connectionDetails.activeChannel == FlowSyncChannelKind.BLE
+                        val badgeColor = if (isBle) Color(0xFF4C8DFF) else Color(0xFF2EC47A)
+                        val rttSuffix = if (rttMs > 0.0) " · ${rttMs.roundToInt()} мс" else ""
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = connectedPeer!!.peerName,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (connectionDetails.activeChannel != FlowSyncChannelKind.NONE) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(FlowDesignTokens.PillRadius))
+                                        .background(badgeColor.copy(alpha = 0.14f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBle) Icons.Filled.Bluetooth else Icons.Filled.Wifi,
+                                        contentDescription = null,
+                                        tint = badgeColor,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = (if (isBle) "Bluetooth LE" else "Wi-Fi LAN") + rttSuffix,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = badgeColor
+                                    )
+                                }
+                            }
+                        }
+                        val detailText = when (connectionDetails.activeChannel) {
+                            FlowSyncChannelKind.LAN -> connectionDetails.lanEndpointDisplay
+                            FlowSyncChannelKind.BLE -> "BLE · Direct GATT"
+                            FlowSyncChannelKind.NONE -> null
+                        }
+                        if (detailText != null) {
+                            Text(
+                                text = detailText,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.fg60
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (pairedPeers.isNotEmpty()) {
+                                "Сопряжённый Mac: ${pairedPeers.first().peerName}"
+                            } else {
+                                "Нет сопряжённого Mac"
+                            },
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = palette.fg60
+                        )
+                    }
                 }
                 FlowTonalIconButton(
                     icon = Icons.Filled.Settings,
@@ -404,8 +463,15 @@ fun FlowSyncDeviceSwitcherSheet(
                         remoteOutput!!.codecDisplay?.let { append(" · $it") }
                         if (remoteOutput!!.isBitPerfect) append(" · Bit-Perfect")
                     }
-                    connectedPeer != null -> "Готов к приёму потока и наушников"
-                    else -> "Спит или оффлайн — разбудить по Wake-on-LAN"
+                    connectedPeer != null -> {
+                        val channelTag = when (connectionDetails.activeChannel) {
+                            FlowSyncChannelKind.BLE -> "BLE · Direct GATT"
+                            FlowSyncChannelKind.LAN -> connectionDetails.lanEndpointDisplay ?: "Wi-Fi LAN"
+                            FlowSyncChannelKind.NONE -> "Подключён"
+                        }
+                        "Готов к приёму потока · $channelTag"
+                    }
+                    else -> "Не подключён — нажмите для подключения или WoL"
                 }
 
                 OutputTargetCard(

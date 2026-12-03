@@ -3,7 +3,7 @@
 Нативный Android-клиент Яндекс Музыки, написанный на **Kotlin**, **Jetpack Compose** и **AndroidX Media3**. Порт нативного macOS-клиента **[`YandexMusicMac` (`flow~`)](https://github.com/GTE159/YandexMusicMac)**.
 
 > [!IMPORTANT]
-> **Синхронизация с macOS (FlowSync):** приложение работает в паре с нативным macOS-клиентом **[`flow~` (YandexMusicMac)](https://github.com/GTE159/YandexMusicMac)** (начиная с версии **v3.0**) по локальной сети — поддерживаются бесшовная передача воспроизведения (State Handoff), пульт управления с экрана блокировки, синхронизация лайков, Wake-on-LAN и общий пул Bluetooth-наушников.
+> **Синхронизация с macOS (FlowSync v2 / v2.1):** приложение работает в паре с нативным macOS-клиентом **[`flow~` (YandexMusicMac)](https://github.com/GTE159/YandexMusicMac)** (начиная с версии **v3.2** для полного BLE/L2CAP-обмена) по локальной сети и Bluetooth Low Energy — поддерживаются бесшовная передача воспроизведения (State Handoff), гибридный транспорт **LAN ↔ BLE GATT**, передача обложек и текстов песен (LRC / Plain) по **BLE L2CAP CoC**, пульт управления с экрана блокировки, синхронизация лайков, Wake-on-LAN и общий пул Bluetooth-наушников.
 
 > [!NOTE]
 > Это неофициальный клиент для личного и образовательного использования. Проект не аффилирован с ООО «Яндекс» и сервисом Яндекс Музыка.
@@ -15,8 +15,9 @@
 
 ## Основные возможности
 
-- **Синхронизация и Handoff с macOS ([`YandexMusicMac`](https://github.com/GTE159/YandexMusicMac) · FlowSync v1):**
-  - **Обнаружение в LAN и защищённое сопряжение:** автоматический поиск Mac по **mDNS / Bonjour** (`_flowsync._tcp.` через `NsdManager`), локальный WebSocket, первичный pairing по 6-значному PIN, проверка совпадения аккаунта (`uidHash`), challenge-response на базе **HMAC-SHA256** и хранение общего ключа в Android Keystore (`FlowSyncKeyStore`).
+- **Синхронизация и Handoff с macOS ([`YandexMusicMac`](https://github.com/GTE159/YandexMusicMac) · FlowSync v2 / v2.1):**
+  - **Гибридный транспорт (LAN ↔ BLE GATT) и защищённое сопряжение:** автоматический поиск Mac по **mDNS / Bonjour** (`_flowsync._tcp.`) и **BLE** без Wi-Fi, локальный WebSocket и прямой **BLE GATT** с прикладным шифрованием (AES-GCM / ChaCha20-Poly1305), сжатием и мгновенным автопереключением при потере/возврате Wi-Fi; первичный pairing по 6-значному PIN, проверка `uidHash`, challenge-response на базе **HMAC-SHA256** и хранение общего ключа в Android Keystore (`FlowSyncKeyStore`).
+  - **Передача обложек и текстов по BLE L2CAP CoC:** двусторонняя передача обложек (JPEG), синхронизированных LRC-субтитров и обычных текстов песен по **BLE L2CAP CoC** (с fallback на GATT/LAN), когда на устройстве-пульте нет интернета или локального кеша.
   - **Бесшовный State Handoff:** передача текущего трека, позиции, очереди и контекста волны между Android и Mac без перегона аудио по Bluetooth — активное устройство воспроизводит оригинальный поток (Lossless FLAC / AAC) напрямую с CDN или из своего `.ymo`-кэша, с транзакционным откатом при сбоях.
   - **Remote Control с телефона:** управление воспроизведением, громкостью и переключением треков на Mac прямо с Android (включая экран блокировки и шторку уведомлений через `MediaSessionService`).
   - **Умный Bluetooth-перехват и Wake-on-LAN:** переключение Bluetooth-наушников между телефоном и Mac при handoff (`AndroidBluetoothHandoffManager`), учёт активных звонков (`CallStateMonitor`) и пробуждение Mac по локальной сети (`WakeOnLanSender`).
@@ -53,9 +54,15 @@ app/src/main/java/com/flow/yandexmusic/
 ├── data/           # Auth, Retrofit/OkHttp API, Rotor, офлайн-загрузки, репозитории, Room/DataStore/Keystore
 ├── di/             # Hilt-модули
 ├── domain/         # Модели данных и криптография (URL signer, AES-256-GCM .ymo)
-├── sync/           # FlowSync v1: mDNS, WebSocket, HMAC-SHA256, Wake-on-LAN, Bluetooth Handoff с macOS
+├── sync/           # FlowSync v2/v2.1: гибридный транспорт (LAN WebSocket + BLE GATT/L2CAP), mDNS, HMAC-SHA256, Wake-on-LAN, Bluetooth Handoff
 └── ui/             # Экраны Compose, темы, навигация, компоненты плеера
 ```
+
+---
+
+## Установка
+
+Скачайте подписанный `flow-v2.0.apk` со страницы [Releases](https://github.com/GTE159/YandexMusicAndroid/releases) и установите на Android-устройство (Android 8.0+ / API 26+).
 
 ---
 

@@ -1,7 +1,9 @@
 package com.flow.yandexmusic.audio.state
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.session.MediaSession as PlatformMediaSession
 import android.net.Uri
 import android.os.PowerManager
 import androidx.compose.runtime.Immutable
@@ -10,6 +12,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.flow.yandexmusic.audio.datasource.OfflineEncryptedDataSource
 import com.flow.yandexmusic.audio.dsp.EqualizerParameterBridge
 import com.flow.yandexmusic.audio.dsp.EqualizerPresets
@@ -23,7 +28,10 @@ import com.flow.yandexmusic.data.local.FlowUserSettings
 import com.flow.yandexmusic.data.local.SettingsDataStore
 import com.flow.yandexmusic.data.network.YMNetworkClient
 import com.flow.yandexmusic.domain.model.OfflineTrackID
+import com.flow.yandexmusic.sync.FlowSyncConstants
 import com.flow.yandexmusic.domain.model.YMAPIException
+import com.flow.yandexmusic.domain.model.YMAudioCodecPreference
+import com.flow.yandexmusic.domain.model.YMAudioQualityPreset
 import com.flow.yandexmusic.domain.model.YMCoverSize
 import com.flow.yandexmusic.domain.model.YMDownloadInfo
 import com.flow.yandexmusic.domain.model.YMTrack
@@ -159,6 +167,9 @@ class PlaybackController @Inject constructor(
     private val _isRemoteVolumeFixed = MutableStateFlow(false)
     val isRemoteVolumeFixed: StateFlow<Boolean> = _isRemoteVolumeFixed.asStateFlow()
 
+    private val _sessionPlatformToken = MutableStateFlow<PlatformMediaSession.Token?>(null)
+    val sessionPlatformToken: StateFlow<PlatformMediaSession.Token?> = _sessionPlatformToken.asStateFlow()
+
     @Volatile
     var waveDelegate: PlaybackWaveDelegate? = null
 
@@ -204,7 +215,12 @@ class PlaybackController @Inject constructor(
     private var lastObservedTimeSec: Double = 0.0
     private var hasReportedStartForCurrentTrack: Boolean = false
     private var hasStartedService: Boolean = false
+    private var mediaControllerFuture: ListenableFuture<MediaController>? = null
+    private var boundMediaController: MediaController? = null
     private var transitionWakeLock: PowerManager.WakeLock? = null
+
+    val isPendingWaveAdvance: Boolean
+        get() = pendingWaveAdvance
 
     init {
         scope.launch {
@@ -268,6 +284,9 @@ class PlaybackController @Inject constructor(
                 _isPlaying.value = isPlaying || orchestrator.isCrossfading || bufferingIntent
                 if (_isPlaying.value) {
                     ensureProgressPolling()
+                }
+                if (isPlaying) {
+                    releaseTransitionWakeLock()
                 }
             }
 
@@ -676,6 +695,7 @@ class PlaybackController @Inject constructor(
         }
         orchestrator.pause()
         _isPlaying.value = false
+        releaseTransitionWakeLock()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -952,7 +972,8 @@ class PlaybackController @Inject constructor(
             orchestrator.stopAndClear()
             _isRemoteControlled.value = true
             _remoteOwnerName.value = ownerName
-            ensureServiceStarted()
+            releaseTransitionWakeLock()
+            ensureServiceStarted(allowForegroundStart = false)
         } else {
             _isRemoteControlled.value = false
             _remoteOwnerName.value = null
@@ -965,12 +986,15 @@ class PlaybackController @Inject constructor(
         snapshot: PlaybackStateSnapshot,
         interpolatedPositionSec: Double,
         preserveSeekPosition: Boolean = false,
+        preserveVolume: Boolean = false,
         remotePeerName: String? = null
     ) {
         if (!isRemoteControlled) return
         _remoteOwnerName.value = remotePeerName ?: _remoteOwnerName.value
         _remoteOutputInfo.value = snapshot.audioOutputInfo
-        _remoteVolume.value = snapshot.volume.coerceIn(0f, 1f)
+        if (!preserveVolume) {
+            _remoteVolume.value = snapshot.volume.coerceIn(0f, 1f)
+        }
         _isRemoteVolumeFixed.value = snapshot.isVolumeFixed
         _isPlaying.value = snapshot.isPlaying
         _isLoading.value = snapshot.isBuffering
@@ -1027,6 +1051,9 @@ class PlaybackController @Inject constructor(
             progressTracker.update(interpolatedPositionSec, durSec)
         }
         sessionLikeStateObserver?.invoke(snapshot.currentTrack?.isLiked ?: false)
+        if (snapshot.isPlaying && !hasStartedService) {
+            ensureServiceStarted(allowForegroundStart = true)
+        }
     }
 
     suspend fun prepareForHandoff(track: YMTrack, positionMs: Long): HandoffAbortReason? {
@@ -1220,7 +1247,9 @@ class PlaybackController @Inject constructor(
         ownerId: String,
         likedTrackIds: Set<String>,
         rotorState: RotorSyncDTO?,
-        includeQueueWindow: Boolean
+        includeQueueWindow: Boolean,
+        queueWindowBack: Int = FlowSyncConstants.QUEUE_WINDOW_BACK,
+        queueWindowAhead: Int = FlowSyncConstants.QUEUE_WINDOW_AHEAD
     ): PlaybackStateSnapshot {
         val track = _currentTrack.value
         val trackDto = track?.let {
@@ -1233,6 +1262,8 @@ class PlaybackController @Inject constructor(
         val slice = FlowSyncQueueWindow.slice(
             queue = _queue.value,
             currentIndex = _currentIndex.value,
+            back = queueWindowBack,
+            ahead = queueWindowAhead,
             includeWindow = includeQueueWindow,
             likedTrackIds = likedTrackIds
         )
@@ -1270,7 +1301,9 @@ class PlaybackController @Inject constructor(
         forceRefresh: Boolean,
         autoPlay: Boolean,
         specificVariant: YMDownloadInfo? = null,
-        retryDelayMs: Long = 0L
+        retryDelayMs: Long = 0L,
+        presetOverride: YMAudioQualityPreset? = null,
+        codecOverride: YMAudioCodecPreference? = null
     ) {
         currentLoadJob?.cancel()
         _isLoading.value = true
@@ -1279,34 +1312,40 @@ class PlaybackController @Inject constructor(
         val canUsePreloaded = seekPositionMs == null &&
             !forceRefresh &&
             specificVariant == null &&
+            presetOverride == null &&
+            codecOverride == null &&
             nextPreloadedCleanId == track.cleanTrackId &&
             nextPreloadedItem != null
 
-        if (canUsePreloaded && orchestrator.promotePreparedNext(track.cleanTrackId, autoPlay)) {
-            _isCurrentOffline.value = nextPreloadedOffline
-            _currentStreamInfo.value = nextPreloadedInfo
-            _availableStreamInfos.value = nextPreloadedAllInfos
-            _audioFormatBadge.value = PlayerAudioFormatBadge(
-                codec = nextPreloadedInfo?.displayCodec ?: "OFFLINE",
-                bitrateKbps = nextPreloadedInfo?.bitrateInKbps ?: 0,
-                isLossless = nextPreloadedInfo?.isLossless ?: false,
-                isOffline = nextPreloadedOffline,
-                isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
-            )
-            audioDeviceManager.updateTrackSampleRate(44_100)
-            clearPreloadMetadataOnly()
+        if (canUsePreloaded) {
             if (autoPlay) {
-                ensureServiceStarted()
+                ensureServiceStarted(allowForegroundStart = true)
             }
-            _isLoading.value = false
-            if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
-                hasReportedStartForCurrentTrack = true
-                waveDelegate?.onTrackStarted(track)
+            if (orchestrator.promotePreparedNext(track.cleanTrackId, autoPlay)) {
+                _isCurrentOffline.value = nextPreloadedOffline
+                _currentStreamInfo.value = nextPreloadedInfo
+                _availableStreamInfos.value = nextPreloadedAllInfos
+                _audioFormatBadge.value = PlayerAudioFormatBadge(
+                    codec = nextPreloadedInfo?.displayCodec ?: "OFFLINE",
+                    bitrateKbps = nextPreloadedInfo?.bitrateInKbps ?: 0,
+                    isLossless = nextPreloadedInfo?.isLossless ?: false,
+                    isOffline = nextPreloadedOffline,
+                    isBitPerfectUsb = audioDeviceManager.bitPerfectStatus.value.isBitPerfectActive
+                )
+                audioDeviceManager.updateTrackSampleRate(44_100)
+                clearPreloadMetadataOnly()
+                _isLoading.value = false
+                if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
+                    hasReportedStartForCurrentTrack = true
+                    waveDelegate?.onTrackStarted(track)
+                }
+                ensureProgressPolling()
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+                if (!autoPlay) {
+                    releaseTransitionWakeLock()
+                }
+                return
             }
-            ensureProgressPolling()
-            remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
-            releaseTransitionWakeLock()
-            return
         }
 
         val cachedPreload = if (canUsePreloaded) {
@@ -1322,16 +1361,52 @@ class PlaybackController @Inject constructor(
 
         val requestTrackId = track.id
         acquireTransitionWakeLock()
+        if (autoPlay) {
+            ensureServiceStarted(allowForegroundStart = true)
+        }
         currentLoadJob = scope.launch {
             try {
                 if (retryDelayMs > 0L) {
                     delay(retryDelayMs)
                 }
-                val resolved = cachedPreload ?: resolveTrackMediaItem(
-                    track = track,
-                    specificVariant = specificVariant,
-                    forceRefresh = forceRefresh
-                )
+                val retryDelaysMs = longArrayOf(700L, 1_500L, 3_000L)
+                var resolveAttempt = 0
+                var resolvedOrNull: ResolvedTrackMedia? = null
+                while (true) {
+                    try {
+                        resolvedOrNull = if (resolveAttempt == 0 && cachedPreload != null) {
+                            cachedPreload
+                        } else {
+                            resolveTrackMediaItem(
+                                track = track,
+                                specificVariant = specificVariant,
+                                forceRefresh = forceRefresh || resolveAttempt > 0,
+                                presetOverride = presetOverride,
+                                codecOverride = codecOverride
+                            )
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        val isRecoverable = t !is YMAPIException.Unauthorized && (
+                            t is java.io.IOException ||
+                                t.cause is java.io.IOException ||
+                                (t is YMAPIException.HttpError && (t.statusCode == 429 || t.statusCode >= 500)) ||
+                                (t is YMAPIException.DecodingError && resolveAttempt < 2)
+                            )
+                        if (isRecoverable &&
+                            resolveAttempt < minOf(MAX_STREAM_RETRIES, retryDelaysMs.size) &&
+                            _currentTrack.value?.id == requestTrackId
+                        ) {
+                            val waitMs = retryDelaysMs[resolveAttempt++]
+                            delay(waitMs)
+                            continue
+                        }
+                        throw t
+                    }
+                }
+                val resolved = resolvedOrNull ?: return@launch
                 if (_currentTrack.value?.id != requestTrackId) return@launch
 
                 _isCurrentOffline.value = resolved.isOffline
@@ -1348,10 +1423,10 @@ class PlaybackController @Inject constructor(
                     if (resolved.downloadInfo?.isLossless == true) 44_100 else 44_100
                 )
 
-                orchestrator.loadAndPlay(resolved.mediaItem, seekPositionMs, autoPlay)
                 if (autoPlay) {
-                    ensureServiceStarted()
+                    ensureServiceStarted(allowForegroundStart = true)
                 }
+                orchestrator.loadAndPlay(resolved.mediaItem, seekPositionMs, autoPlay)
                 _isLoading.value = false
                 if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
                     hasReportedStartForCurrentTrack = true
@@ -1359,18 +1434,21 @@ class PlaybackController @Inject constructor(
                 }
                 ensureProgressPolling()
                 remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+                if (!autoPlay) {
+                    releaseTransitionWakeLock()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 if (_currentTrack.value?.id != requestTrackId) return@launch
                 _isLoading.value = false
                 _isPlaying.value = false
+                releaseTransitionWakeLock()
                 _errorMessage.value = when (t) {
                     is YMAPIException.Unauthorized -> "Сессия истекла. Войдите снова."
                     else -> "Не удалось воспроизвести трек: ${t.message ?: t::class.java.simpleName}"
                 }
-            } finally {
-                releaseTransitionWakeLock()
+                remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
             }
         }
     }
@@ -1385,10 +1463,12 @@ class PlaybackController @Inject constructor(
     private suspend fun resolveTrackMediaItem(
         track: YMTrack,
         specificVariant: YMDownloadInfo?,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        presetOverride: YMAudioQualityPreset? = null,
+        codecOverride: YMAudioCodecPreference? = null
     ): ResolvedTrackMedia {
         val cleanId = track.cleanTrackId
-        val offline = if (specificVariant == null) {
+        val offline = if (specificVariant == null && presetOverride == null && codecOverride == null) {
             libraryDelegate?.resolveOfflineAudio(cleanId)
         } else {
             null
@@ -1412,8 +1492,8 @@ class PlaybackController @Inject constructor(
 
         val stream = networkClient.resolveAudioStream(
             trackId = track.id,
-            preset = latestSettings.audioQualityPreset,
-            codecPreference = latestSettings.audioCodecPreference,
+            preset = presetOverride ?: latestSettings.audioQualityPreset,
+            codecPreference = codecOverride ?: latestSettings.audioCodecPreference,
             specificInfo = specificVariant,
             forceRefresh = forceRefresh
         )
@@ -1502,12 +1582,16 @@ class PlaybackController @Inject constructor(
             val trackedMs = (progressTracker.progress.value.currentTimeSec * 1000.0).toLong()
             val resumeMs = maxOf(orchestrator.currentPositionMs(), trackedMs)
             val delayMs = if (isHttpAuthOrExpired) 150L else retryCount * 500L
+            val currentCodec = _currentStreamInfo.value?.codec?.lowercase().orEmpty()
+            val shouldFallbackToMp3 = retryCount >= 2 || currentCodec.contains("flac-mp4")
             loadAndStartTrack(
                 track = current,
                 seekPositionMs = resumeMs,
                 forceRefresh = true,
                 autoPlay = true,
-                retryDelayMs = delayMs
+                retryDelayMs = delayMs,
+                presetOverride = if (shouldFallbackToMp3) YMAudioQualityPreset.HIGH_320 else null,
+                codecOverride = if (shouldFallbackToMp3) YMAudioCodecPreference.MP3 else null
             )
             return
         }
@@ -1516,6 +1600,7 @@ class PlaybackController @Inject constructor(
         _isPlaying.value = false
         releaseTransitionWakeLock()
         _errorMessage.value = "Ошибка потока: ${exception.message ?: exception.errorCodeName}"
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
     private fun ensureProgressPolling() {
@@ -1634,6 +1719,7 @@ class PlaybackController @Inject constructor(
         lastObservedTimeSec = 0.0
         sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
         waveDelegate?.onTrackStarted(incomingTrack)
+        remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
 
         if (_isWaveMode.value && (list.size - nextIdx) <= 2) {
             waveDelegate?.onQueueNeedsMoreTracks()
@@ -1702,9 +1788,7 @@ class PlaybackController @Inject constructor(
                     setReferenceCounted(false)
                 }.also { transitionWakeLock = it }
             }
-            if (!wl.isHeld) {
-                wl.acquire(25_000L)
-            }
+            wl.acquire(35_000L)
         }
     }
 
@@ -1717,17 +1801,55 @@ class PlaybackController @Inject constructor(
         }
     }
 
-    fun setPlaybackServiceActive(active: Boolean) {
-        hasStartedService = active
+    fun setSessionPlatformToken(token: PlatformMediaSession.Token?) {
+        _sessionPlatformToken.value = token
     }
 
-    private fun ensureServiceStarted() {
-        if (hasStartedService) return
-        val intent = Intent(context, FlowPlaybackService::class.java)
+    fun setPlaybackServiceActive(active: Boolean) {
+        if (!active) {
+            hasStartedService = false
+            boundMediaController = null
+            mediaControllerFuture = null
+        }
+    }
+
+    fun markServiceCommandStarted() {
+        hasStartedService = true
+    }
+
+    private fun ensureMediaControllerBound() {
+        val existing = boundMediaController
+        if (existing != null && existing.isConnected) return
+        if (existing != null && !existing.isConnected) {
+            boundMediaController = null
+            mediaControllerFuture = null
+        }
+        if (mediaControllerFuture != null) return
+        runCatching {
+            val token = SessionToken(context, ComponentName(context, FlowPlaybackService::class.java))
+            val future = MediaController.Builder(context, token).buildAsync()
+            mediaControllerFuture = future
+            future.addListener({
+                runCatching {
+                    boundMediaController = future.get()
+                }.onFailure {
+                    mediaControllerFuture = null
+                }
+            }, ContextCompat.getMainExecutor(context))
+        }
+    }
+
+    private fun ensureServiceStarted(allowForegroundStart: Boolean = true) {
+        ensureMediaControllerBound()
+        if (!allowForegroundStart || hasStartedService) return
+        val intent = Intent(context, FlowPlaybackService::class.java).apply {
+            action = FlowPlaybackService.ACTION_START_PLAYBACK
+        }
         runCatching {
             try {
                 context.startService(intent)
             } catch (_: IllegalStateException) {
+                intent.putExtra(FlowPlaybackService.EXTRA_STARTED_IN_FOREGROUND, true)
                 ContextCompat.startForegroundService(context, intent)
             }
             hasStartedService = true

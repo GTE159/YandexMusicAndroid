@@ -37,7 +37,10 @@ data class DiscoveredFlowSyncPeer(
     val protocolVersion: Int = FlowSyncConstants.PROTOCOL_VERSION,
     val matchesAccount: Boolean = false,
     val accountMismatch: Boolean = false,
-    val lastSeenAtMs: Long = System.currentTimeMillis()
+    val lastSeenAtMs: Long = System.currentTimeMillis(),
+    val availableViaLan: Boolean = true,
+    val availableViaBle: Boolean = false,
+    val bleAddress: String? = null
 ) {
     fun toEndpoint(): FlowSyncEndpoint = FlowSyncEndpoint(
         deviceId = deviceId,

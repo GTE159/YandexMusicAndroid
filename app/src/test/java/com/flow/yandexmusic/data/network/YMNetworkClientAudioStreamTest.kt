@@ -179,4 +179,70 @@ class YMNetworkClientAudioStreamTest {
         assertEquals("flac-mp4", resolved.downloadInfo.codec)
         assertNotNull(resolved.allAvailableInfos.firstOrNull { it.bitrateInKbps == 320 })
     }
+
+    @Test
+    fun resolveAudioStream_skipsRedundantFileInfoCallsWhenCatalogSatisfiesPreset() = runBlocking {
+        val requestedPaths = mutableListOf<String>()
+        val storageUrl = apiServer.url("/storage/mp3-320").toString()
+        apiServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                synchronized(requestedPaths) { requestedPaths.add(path) }
+                return when {
+                    path.startsWith("/tracks/888/download-info") -> {
+                        MockResponse().setResponseCode(200).setBody(
+                            """
+                            {
+                              "invocationInfo":{"req-id":"1"},
+                              "result":[
+                                {"codec":"mp3","bitrateInKbps":320,"gain":false,"preview":false,"downloadInfoUrl":"$storageUrl"}
+                              ]
+                            }
+                            """.trimIndent()
+                        )
+                    }
+                    path.startsWith("/storage/mp3-320") -> {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"host":"s1.storage.yandex.net","path":"/track.mp3","ts":"00062e91","s":"secret"}"""
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val resolved = client.resolveAudioStream(
+            trackId = "888",
+            preset = YMAudioQualityPreset.HIGH_320,
+            codecPreference = YMAudioCodecPreference.ANY
+        )
+
+        assertEquals("mp3", resolved.downloadInfo.codec)
+        assertEquals(320, resolved.downloadInfo.bitrateInKbps)
+        // Only download-info, flac /get-file-info (desktop+mobile), and storage fetch — no mp3/aac/he-aac /get-file-info storm
+        assertTrue(requestedPaths.none { it.contains("codecs=mp3") || it.contains("codecs=aac") || it.contains("codecs=he-aac") })
+    }
+
+    @Test
+    fun resolveAudioStream_propagatesHttp429InsteadOfMaskingAsDecodingError() = runBlocking {
+        apiServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse().setResponseCode(429).setBody("""{"error":"rate_limited"}""")
+            }
+        }
+
+        var thrown: Throwable? = null
+        try {
+            client.resolveAudioStream(
+                trackId = "999",
+                preset = YMAudioQualityPreset.HIGH_320,
+                codecPreference = YMAudioCodecPreference.ANY
+            )
+        } catch (t: Throwable) {
+            thrown = t
+        }
+
+        assertTrue(thrown is com.flow.yandexmusic.domain.model.YMAPIException.HttpError)
+        assertEquals(429, (thrown as com.flow.yandexmusic.domain.model.YMAPIException.HttpError).statusCode)
+    }
 }

@@ -45,6 +45,60 @@ object FlowSyncConstants {
     const val CLOSE_CODE_UNAUTHORIZED: Int = 4001
     const val CLOSE_CODE_ACCOUNT_MISMATCH: Int = 4002
     const val CLOSE_CODE_AUTH_TIMEOUT: Int = 4003
+
+    // FlowSync v2 BLE GATT UUIDs
+    const val BLE_SERVICE_UUID: String = "F1050001-464C-4F57-5359-4E4356320000"
+    const val BLE_RX_CHARACTERISTIC_UUID: String = "F1050002-464C-4F57-5359-4E4356320000"
+    const val BLE_TX_CHARACTERISTIC_UUID: String = "F1050003-464C-4F57-5359-4E4356320000"
+    const val BLE_INFO_CHARACTERISTIC_UUID: String = "F1050004-464C-4F57-5359-4E4356320000"
+    const val BLE_CCCD_UUID: String = "00002902-0000-1000-8000-00805F9B34FB"
+    const val BLE_QUEUE_WINDOW_BACK: Int = 2
+    const val BLE_QUEUE_WINDOW_AHEAD: Int = 10
+}
+
+@Serializable
+enum class FlowSyncChannelKind(val rawValue: String) {
+    @SerialName("none")
+    NONE("none"),
+
+    @SerialName("lan")
+    LAN("lan"),
+
+    @SerialName("ble")
+    BLE("ble")
+}
+
+@Serializable
+enum class FlowSyncTransportMode(
+    val rawValue: String,
+    val title: String,
+    val subtitle: String
+) {
+    @SerialName("auto")
+    AUTO(
+        rawValue = "auto",
+        title = "Авто (Wi-Fi + BLE)",
+        subtitle = "Wi-Fi LAN в приоритете, автоматический переход на Bluetooth LE при потере сети"
+    ),
+
+    @SerialName("lanOnly")
+    LAN_ONLY(
+        rawValue = "lanOnly",
+        title = "Только Wi-Fi",
+        subtitle = "Классический режим FlowSync v1 только по локальной сети"
+    ),
+
+    @SerialName("bleOnly")
+    BLE_ONLY(
+        rawValue = "bleOnly",
+        title = "Только Bluetooth LE",
+        subtitle = "Прямое соединение с Mac по BLE GATT без Wi-Fi"
+    );
+
+    companion object {
+        fun fromRawValue(raw: String?): FlowSyncTransportMode =
+            entries.firstOrNull { it.rawValue == raw } ?: AUTO
+    }
 }
 
 val FlowSyncJson: Json = Json {
@@ -105,7 +159,13 @@ enum class FlowSyncMessageType(val rawValue: String) {
     ACK("ack"),
 
     @SerialName("error")
-    ERROR("error");
+    ERROR("error"),
+
+    @SerialName("asset_request")
+    ASSET_REQUEST("asset_request"),
+
+    @SerialName("asset_response")
+    ASSET_RESPONSE("asset_response");
 
     companion object {
         fun fromRawValue(raw: String): FlowSyncMessageType? =
@@ -182,6 +242,14 @@ sealed interface FlowSyncPayload {
 
     data class Error(val value: ErrorPayload) : FlowSyncPayload {
         override val messageType: FlowSyncMessageType = FlowSyncMessageType.ERROR
+    }
+
+    data class AssetRequest(val value: AssetRequestPayload) : FlowSyncPayload {
+        override val messageType: FlowSyncMessageType = FlowSyncMessageType.ASSET_REQUEST
+    }
+
+    data class AssetResponse(val value: AssetResponsePayload) : FlowSyncPayload {
+        override val messageType: FlowSyncMessageType = FlowSyncMessageType.ASSET_RESPONSE
     }
 }
 
@@ -306,6 +374,12 @@ object FlowSyncEnvelopeSerializer : KSerializer<FlowSyncEnvelope> {
             FlowSyncMessageType.ERROR -> FlowSyncPayload.Error(
                 json.decodeFromJsonElement(ErrorPayload.serializer(), payloadElem)
             )
+            FlowSyncMessageType.ASSET_REQUEST -> FlowSyncPayload.AssetRequest(
+                json.decodeFromJsonElement(AssetRequestPayload.serializer(), payloadElem)
+            )
+            FlowSyncMessageType.ASSET_RESPONSE -> FlowSyncPayload.AssetResponse(
+                json.decodeFromJsonElement(AssetResponsePayload.serializer(), payloadElem)
+            )
         }
 
         return FlowSyncEnvelope(
@@ -342,6 +416,8 @@ object FlowSyncEnvelopeSerializer : KSerializer<FlowSyncEnvelope> {
             is FlowSyncPayload.Pong -> json.encodeToJsonElement(PongPayload.serializer(), p.value)
             is FlowSyncPayload.Ack -> json.encodeToJsonElement(AckPayload.serializer(), p.value)
             is FlowSyncPayload.Error -> json.encodeToJsonElement(ErrorPayload.serializer(), p.value)
+            is FlowSyncPayload.AssetRequest -> json.encodeToJsonElement(AssetRequestPayload.serializer(), p.value)
+            is FlowSyncPayload.AssetResponse -> json.encodeToJsonElement(AssetResponsePayload.serializer(), p.value)
         }
 
         val obj = buildJsonObject {
@@ -401,7 +477,10 @@ data class FlowSyncCapabilities(
     val supportsBtHandoff: Boolean = true,
     val canToggleBluetoothPower: Boolean = true,
     val supportsWol: Boolean = true,
-    val supportsLossless: Boolean = true
+    val supportsLossless: Boolean = true,
+    val supportsBleTransport: Boolean = false,
+    val supportsAssetTransfer: Boolean = false,
+    val bleL2capPsm: Int? = null
 )
 
 @Serializable
@@ -727,6 +806,8 @@ object FlowSyncQueueWindow {
     fun slice(
         queue: List<YMTrack>,
         currentIndex: Int,
+        back: Int = FlowSyncConstants.QUEUE_WINDOW_BACK,
+        ahead: Int = FlowSyncConstants.QUEUE_WINDOW_AHEAD,
         includeWindow: Boolean,
         likedTrackIds: Set<String> = emptySet()
     ): FlowSyncQueueWindowSlice {
@@ -739,8 +820,8 @@ object FlowSyncQueueWindow {
             )
         }
         val clampedIndex = currentIndex.coerceIn(0, queue.lastIndex)
-        val start = (clampedIndex - FlowSyncConstants.QUEUE_WINDOW_BACK).coerceAtLeast(0)
-        val end = (clampedIndex + FlowSyncConstants.QUEUE_WINDOW_AHEAD).coerceAtMost(queue.lastIndex)
+        val start = (clampedIndex - back.coerceAtLeast(0)).coerceAtLeast(0)
+        val end = (clampedIndex + ahead.coerceAtLeast(0)).coerceAtMost(queue.lastIndex)
         val window = if (includeWindow) {
             queue.subList(start, end + 1).map { track ->
                 SyncTrackDTO.fromTrack(
@@ -1168,4 +1249,54 @@ data class AudioPoolSyncPayload(
     val devices: List<SharedAudioDeviceDTO>,
     val selectedHeadphoneMac: String? = null,
     val selectedHeadphoneName: String? = null
+)
+
+// MARK: - v2.1 Asset Transfer Payloads (Covers & Lyrics)
+
+@Serializable
+enum class FlowSyncAssetKind(val rawValue: String) {
+    @SerialName("cover")
+    COVER("cover"),
+
+    @SerialName("coverThumb")
+    COVER_THUMB("coverThumb"),
+
+    @SerialName("lyricsLrc")
+    LYRICS_LRC("lyricsLrc"),
+
+    @SerialName("lyricsPlain")
+    LYRICS_PLAIN("lyricsPlain")
+}
+
+@Serializable
+data class AssetRequestPayload(
+    val requestId: String = UUID.randomUUID().toString(),
+    val kind: FlowSyncAssetKind,
+    val trackId: String,
+    val coverUri: String? = null,
+    val maxDimensionPx: Int? = null,
+    val preferL2cap: Boolean = true
+)
+
+@Serializable
+data class AssetResponsePayload(
+    val requestId: String,
+    val kind: FlowSyncAssetKind,
+    val trackId: String,
+    val coverUri: String? = null,
+    val found: Boolean,
+    val deliveredViaL2cap: Boolean = false,
+    val mimeType: String? = null,
+    val dataBase64: String? = null,
+    val textContent: String? = null,
+    val errorReason: String? = null
+)
+
+@Serializable
+data class L2capAssetMeta(
+    val requestId: String,
+    val kind: FlowSyncAssetKind,
+    val trackId: String,
+    val coverUri: String? = null,
+    val mimeType: String
 )

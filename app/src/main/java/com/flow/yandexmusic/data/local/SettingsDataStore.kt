@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.flow.yandexmusic.domain.model.YMAudioCodecPreference
 import com.flow.yandexmusic.domain.model.YMAudioQualityPreset
 import com.flow.yandexmusic.domain.model.YMRotorAPIMode
+import com.flow.yandexmusic.sync.FlowSyncTransportMode
 import com.flow.yandexmusic.sync.HeadphoneMode
 import com.flow.yandexmusic.ui.theme.YMAppTheme
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -49,6 +50,7 @@ data class FlowUserSettings(
     val eqPreampDb: Float = 0f,
     val eqBandsDb: List<Float> = List(10) { 0f },
     val flowSyncEnabled: Boolean = true,
+    val flowSyncTransportMode: FlowSyncTransportMode = FlowSyncTransportMode.AUTO,
     val flowSyncHeadphoneMode: HeadphoneMode = HeadphoneMode.SINGLE_POINT_AUTO,
     val flowSyncPauseMacOnCall: Boolean = false,
     val flowSyncPreferredMacDeviceId: String? = null,
@@ -141,6 +143,7 @@ class SettingsDataStore @Inject constructor(
             eqPreampDb = (prefs[Keys.EQ_PREAMP_DB] ?: 0f).coerceIn(-12f, 12f),
             eqBandsDb = rawBands,
             flowSyncEnabled = prefs[Keys.FLOWSYNC_ENABLED] ?: true,
+            flowSyncTransportMode = FlowSyncTransportMode.fromRawValue(prefs[Keys.FLOWSYNC_TRANSPORT_MODE]),
             flowSyncHeadphoneMode = HeadphoneMode.fromRawValue(prefs[Keys.FLOWSYNC_HEADPHONE_MODE]),
             flowSyncPauseMacOnCall = prefs[Keys.FLOWSYNC_PAUSE_MAC_ON_CALL] ?: false,
             flowSyncPreferredMacDeviceId = prefs[Keys.FLOWSYNC_PREFERRED_MAC_ID],
@@ -243,6 +246,10 @@ class SettingsDataStore @Inject constructor(
         dataStore.edit { it[Keys.FLOWSYNC_ENABLED] = enabled }
     }
 
+    suspend fun setFlowSyncTransportMode(mode: FlowSyncTransportMode) {
+        dataStore.edit { it[Keys.FLOWSYNC_TRANSPORT_MODE] = mode.rawValue }
+    }
+
     suspend fun setFlowSyncHeadphoneMode(mode: HeadphoneMode) {
         dataStore.edit { it[Keys.FLOWSYNC_HEADPHONE_MODE] = mode.rawValue }
     }
@@ -296,6 +303,7 @@ class SettingsDataStore @Inject constructor(
         val EQ_PREAMP_DB = floatPreferencesKey("eq_preamp_db")
         val EQ_BANDS = stringPreferencesKey("eq_bands_db")
         val FLOWSYNC_ENABLED = booleanPreferencesKey("flowsync_enabled")
+        val FLOWSYNC_TRANSPORT_MODE = stringPreferencesKey("flowsync_transport_mode")
         val FLOWSYNC_HEADPHONE_MODE = stringPreferencesKey("flowsync_headphone_mode")
         val FLOWSYNC_PAUSE_MAC_ON_CALL = booleanPreferencesKey("flowsync_pause_mac_on_call")
         val FLOWSYNC_PREFERRED_MAC_ID = stringPreferencesKey("flowsync_preferred_mac_id")

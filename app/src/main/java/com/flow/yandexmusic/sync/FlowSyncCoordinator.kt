@@ -16,11 +16,16 @@ import com.flow.yandexmusic.data.auth.AuthService
 import com.flow.yandexmusic.data.auth.SessionLifecycleListener
 import com.flow.yandexmusic.data.local.FlowUserSettings
 import com.flow.yandexmusic.data.local.SettingsDataStore
+import com.flow.yandexmusic.data.network.YMNetworkClient
 import com.flow.yandexmusic.data.repository.LikesRepository
 import com.flow.yandexmusic.data.rotor.SavedWavePresetStore
 import com.flow.yandexmusic.data.rotor.WaveSessionController
+import com.flow.yandexmusic.domain.model.OfflineTrackID
+import com.flow.yandexmusic.domain.model.YMCoverSize
+import com.flow.yandexmusic.domain.model.YMCoverURLBuilder
 import com.flow.yandexmusic.domain.model.YMWaveTuningSignal
 import com.flow.yandexmusic.domain.model.YMWaveVibePreset
+import com.flow.yandexmusic.ui.components.FlowImagePipeline
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -29,11 +34,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -44,6 +54,19 @@ data class ConnectedFlowSyncPeer(
     val peerId: String,
     val peerName: String,
     val capabilities: FlowSyncCapabilities? = null
+)
+
+@Immutable
+data class FlowSyncConnectionDetails(
+    val connectedPeerId: String? = null,
+    val connectedPeerName: String? = null,
+    val activeChannel: FlowSyncChannelKind = FlowSyncChannelKind.NONE,
+    val transportMode: FlowSyncTransportMode = FlowSyncTransportMode.AUTO,
+    val lanState: FlowSyncTransportState = FlowSyncTransportState.Stopped,
+    val bleState: FlowSyncTransportState = FlowSyncTransportState.Stopped,
+    val lanEndpointDisplay: String? = null,
+    val bleAddressDisplay: String? = null,
+    val rttMs: Double = 0.0
 )
 
 @Immutable
@@ -68,6 +91,7 @@ data class FlowSyncCoordinatorConfig(
     val seekThrottleMs: Long = 150L,
     val seekLockDurationMs: Long = 700L,
     val volumeThrottleMs: Long = 100L,
+    val volumeLockDurationMs: Long = 600L,
     val handoffTimeoutMs: Int = 18_000,
     val wolWaitTimeoutMs: Long = 8_000L,
     val handoffCooldownMs: Long = 2_500L,
@@ -105,7 +129,11 @@ class FlowSyncCoordinator internal constructor(
     private val audioDeviceManager: AndroidAudioDeviceManager,
     private val elapsedRealtimeMsProvider: () -> Long,
     private val epochMsProvider: () -> Long,
-    private val config: FlowSyncCoordinatorConfig
+    private val config: FlowSyncCoordinatorConfig,
+    private val bleDiscoveryManager: BleDiscoveryManager? = null,
+    private val assetManager: FlowSyncAssetManager? = null,
+    private val flowImagePipeline: FlowImagePipeline? = null,
+    private val networkClient: YMNetworkClient? = null
 ) : SessionLifecycleListener, PlaybackRemoteDelegate, RemoteSyncPlayerDelegate {
 
     @Inject
@@ -114,6 +142,7 @@ class FlowSyncCoordinator internal constructor(
         transport: FlowSyncTransport,
         keyStore: FlowSyncKeyStore,
         discoveryManager: MdnsDiscoveryManager,
+        bleDiscoveryManager: BleDiscoveryManager,
         wakeOnLanSender: WakeOnLanSender,
         bluetoothHandoffManager: AndroidBluetoothHandoffManager,
         callStateMonitor: CallStateMonitor,
@@ -123,7 +152,10 @@ class FlowSyncCoordinator internal constructor(
         waveSessionController: WaveSessionController,
         likesRepository: LikesRepository,
         savedWavePresetStore: SavedWavePresetStore,
-        audioDeviceManager: AndroidAudioDeviceManager
+        audioDeviceManager: AndroidAudioDeviceManager,
+        assetManager: FlowSyncAssetManager,
+        flowImagePipeline: FlowImagePipeline,
+        networkClient: YMNetworkClient
     ) : this(
         context = context,
         transport = transport,
@@ -141,7 +173,11 @@ class FlowSyncCoordinator internal constructor(
         audioDeviceManager = audioDeviceManager,
         elapsedRealtimeMsProvider = { SystemClock.elapsedRealtime() },
         epochMsProvider = { System.currentTimeMillis() },
-        config = FlowSyncCoordinatorConfig.SPEC_DEFAULT
+        config = FlowSyncCoordinatorConfig.SPEC_DEFAULT,
+        bleDiscoveryManager = bleDiscoveryManager,
+        assetManager = assetManager,
+        flowImagePipeline = flowImagePipeline,
+        networkClient = networkClient
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -152,8 +188,27 @@ class FlowSyncCoordinator internal constructor(
     val activeOwnerId: StateFlow<String> = _activeOwnerId.asStateFlow()
 
     val transportState: StateFlow<FlowSyncTransportState> = transport.state
-    val discoveredPeers: StateFlow<List<DiscoveredFlowSyncPeer>> = discoveryManager.discoveredPeers
-    val isDiscovering: StateFlow<Boolean> = discoveryManager.isDiscovering
+    private val _activeChannel = MutableStateFlow(FlowSyncChannelKind.NONE)
+    val activeChannel: StateFlow<FlowSyncChannelKind> = _activeChannel.asStateFlow()
+
+    val hasBlePermissions: StateFlow<Boolean> =
+        bleDiscoveryManager?.hasBlePermissions ?: MutableStateFlow(false)
+
+    val discoveredPeers: StateFlow<List<DiscoveredFlowSyncPeer>> = if (bleDiscoveryManager != null) {
+        combine(discoveryManager.discoveredPeers, bleDiscoveryManager.discoveredPeers) { lanPeers, blePeers ->
+            mergeDiscoveredPeers(lanPeers, blePeers)
+        }.stateIn(scope, SharingStarted.Eagerly, discoveryManager.discoveredPeers.value)
+    } else {
+        discoveryManager.discoveredPeers
+    }
+
+    val isDiscovering: StateFlow<Boolean> = if (bleDiscoveryManager != null) {
+        combine(discoveryManager.isDiscovering, bleDiscoveryManager.isDiscovering) { lan, ble ->
+            lan || ble
+        }.stateIn(scope, SharingStarted.Eagerly, false)
+    } else {
+        discoveryManager.isDiscovering
+    }
     val discoveryError: StateFlow<String?> = discoveryManager.discoveryError
     val pairedPeers: StateFlow<List<PairedPeerRecord>> = keyStore.pairedPeers
     val a2dpStatus: StateFlow<A2dpControlStatus> = bluetoothHandoffManager.a2dpStatus
@@ -166,6 +221,39 @@ class FlowSyncCoordinator internal constructor(
 
     private val _rttMs = MutableStateFlow(0.0)
     val rttMs: StateFlow<Double> = _rttMs.asStateFlow()
+
+    private val _transportMode = MutableStateFlow(FlowSyncTransportMode.AUTO)
+
+    val connectionDetails: StateFlow<FlowSyncConnectionDetails> = combine(
+        _connectedPeer,
+        _activeChannel,
+        _transportMode,
+        (transport as? HybridFlowSyncTransport)?.lanState ?: transport.state,
+        (transport as? HybridFlowSyncTransport)?.bleState ?: MutableStateFlow(FlowSyncTransportState.Stopped),
+        _rttMs
+    ) { values ->
+        val peer = values[0] as ConnectedFlowSyncPeer?
+        val channel = values[1] as FlowSyncChannelKind
+        val mode = values[2] as FlowSyncTransportMode
+        val lanSt = values[3] as FlowSyncTransportState
+        val bleSt = values[4] as FlowSyncTransportState
+        val rtt = values[5] as Double
+        val hybrid = transport as? HybridFlowSyncTransport
+        val ep = hybrid?.currentTargetEndpoint() ?: lastConnectedEndpoint
+        val lanDisplay = ep?.takeIf { it.host.isNotBlank() && it.port > 0 }?.let { "${it.host}:${it.port}" }
+        val bleDisplay = hybrid?.currentBleAddress()
+        FlowSyncConnectionDetails(
+            connectedPeerId = peer?.peerId,
+            connectedPeerName = peer?.peerName,
+            activeChannel = channel,
+            transportMode = mode,
+            lanState = lanSt,
+            bleState = bleSt,
+            lanEndpointDisplay = lanDisplay,
+            bleAddressDisplay = bleDisplay,
+            rttMs = rtt
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, FlowSyncConnectionDetails())
 
     private val _lastErrorMessage = MutableStateFlow<String?>(null)
     val lastErrorMessage: StateFlow<String?> = _lastErrorMessage.asStateFlow()
@@ -207,6 +295,7 @@ class FlowSyncCoordinator internal constructor(
     private var remoteAnchorRate: Double = 0.0
     private var remoteAnchorDurationMs: Long = 0L
     private var seekLockUntilElapsedMs: Long = 0L
+    private var volumeLockUntilElapsedMs: Long = 0L
     private var lastSeekSentElapsedMs: Long = 0L
     private var lastVolumeSentElapsedMs: Long = 0L
     private var pendingThrottledSeekCommand: CommandPayload? = null
@@ -238,10 +327,12 @@ class FlowSyncCoordinator internal constructor(
     private var pendingIncomingHandoff: PendingIncomingHandoff? = null
 
     private val pendingAckWaiters = ConcurrentHashMap<String, CompletableDeferred<AckPayload>>()
+    private val criticalCommandSeq = ConcurrentHashMap<FlowSyncCommandAction, Long>()
     private var lastBtHandoffCompletedAtMs: Long = 0L
     private var handoffWakeLock: PowerManager.WakeLock? = null
 
     private fun acquireHandoffWakeLock() {
+        (transport as? HybridFlowSyncTransport)?.boostBlePriorityIfNeeded(6_000L)
         val pm = context?.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         runCatching {
             val wl = handoffWakeLock ?: pm.newWakeLock(
@@ -297,16 +388,310 @@ class FlowSyncCoordinator internal constructor(
                 }
             }
         }
+        (transport as? HybridFlowSyncTransport)?.onWifiAvailableForUpgrade = {
+            if (latestSettings.flowSyncEnabled &&
+                latestSettings.flowSyncTransportMode != FlowSyncTransportMode.BLE_ONLY
+            ) {
+                discoveryManager.startDiscovery(
+                    ownerUid = authService.currentUserId(),
+                    autoStopAfterMs = 12_000L
+                )
+            }
+        }
         startTransportEventCollection()
+        setupAssetTransferHooks()
         observeSettings()
         observeDiscoveredPeers()
         startHeartbeatLoop()
         scope.launch { rebuildSharedAudioPool() }
     }
 
+    private fun setupAssetTransferHooks() {
+        val mgr = assetManager ?: return
+        mgr.requestSender = { req ->
+            if (_connectedPeer.value == null || _handoffState.value.isInProgress) {
+                false
+            } else {
+                val hybrid = transport as? HybridFlowSyncTransport
+                if (req.preferL2cap && _activeChannel.value == FlowSyncChannelKind.BLE) {
+                    runCatching { hybrid?.ensureL2capReady() }
+                }
+                runCatching {
+                    sendEnvelope(FlowSyncPayload.AssetRequest(req))
+                    true
+                }.getOrDefault(false)
+            }
+        }
+
+        flowImagePipeline?.peerCoverFileResolver = { rawCoverUri, offlineTrackId ->
+            mgr.findCachedCoverFileByUri(rawCoverUri, offlineTrackId)
+        }
+
+        flowImagePipeline?.peerCoverFallback = { coverUrl ->
+            if (_connectedPeer.value?.capabilities?.supportsAssetTransfer != true) {
+                null
+            } else {
+                val track = lastRemoteSnapshot?.currentTrack
+                val normalized = FlowSyncAssetManager.AssetKey.normalizeCoverUri(coverUrl)
+                val trackUriNorm = track?.coverUri?.let { FlowSyncAssetManager.AssetKey.normalizeCoverUri(it) }
+                val matchedTrack = (trackUriNorm != null && trackUriNorm == normalized)
+                val trackId = if (matchedTrack) track!!.id else "cover"
+                val coverUri = if (matchedTrack) track!!.coverUri!! else normalized
+                val preferL2cap = _activeChannel.value == FlowSyncChannelKind.BLE &&
+                    (transport as? HybridFlowSyncTransport)?.canUseL2cap == true
+                val bytes = mgr.fetchCoverFromPeer(
+                    trackId = trackId,
+                    coverUri = coverUri,
+                    preferL2cap = preferL2cap
+                )
+                if (bytes != null) {
+                    flowImagePipeline.notifyPeerCoverUpdated()
+                    mgr.coverCacheFile(trackId, coverUri).takeIf { it.exists() }
+                } else {
+                    null
+                }
+            }
+        }
+
+        networkClient?.peerLyricsFallback = { cleanTrackId, wantLrc ->
+            if (_connectedPeer.value?.capabilities?.supportsAssetTransfer != true) {
+                null
+            } else {
+                val preferL2cap = _activeChannel.value == FlowSyncChannelKind.BLE &&
+                    (transport as? HybridFlowSyncTransport)?.canUseL2cap == true
+                mgr.fetchLyricsFromPeer(
+                    trackId = cleanTrackId,
+                    wantLrc = wantLrc,
+                    preferL2cap = preferL2cap
+                )
+            }
+        }
+    }
+
+    private suspend fun handleIncomingAssetRequest(request: AssetRequestPayload) {
+        val mgr = assetManager ?: return
+        if (_handoffState.value.isInProgress) {
+            runCatching {
+                sendEnvelope(
+                    FlowSyncPayload.AssetResponse(
+                        AssetResponsePayload(
+                            requestId = request.requestId,
+                            kind = request.kind,
+                            trackId = request.trackId,
+                            coverUri = request.coverUri,
+                            found = false,
+                            errorReason = "BUSY_HANDOFF"
+                        )
+                    )
+                )
+            }
+            return
+        }
+
+        val channel = _activeChannel.value
+        val hybrid = transport as? HybridFlowSyncTransport
+
+        if (request.kind == FlowSyncAssetKind.LYRICS_LRC || request.kind == FlowSyncAssetKind.LYRICS_PLAIN) {
+            val text = mgr.prepareLyricsForRequest(request)
+            if (text.isNullOrEmpty()) {
+                runCatching {
+                    sendEnvelope(
+                        FlowSyncPayload.AssetResponse(
+                            AssetResponsePayload(
+                                requestId = request.requestId,
+                                kind = request.kind,
+                                trackId = request.trackId,
+                                coverUri = request.coverUri,
+                                found = false,
+                                errorReason = "NOT_FOUND"
+                            )
+                        )
+                    )
+                }
+                return
+            }
+            val utf8Bytes = text.toByteArray(Charsets.UTF_8)
+            if (channel == FlowSyncChannelKind.BLE && utf8Bytes.size > 16 * 1024 && request.preferL2cap && hybrid?.canUseL2cap == true) {
+                val meta = L2capAssetMeta(
+                    requestId = request.requestId,
+                    kind = request.kind,
+                    trackId = request.trackId,
+                    coverUri = request.coverUri,
+                    mimeType = "text/plain; charset=utf-8"
+                )
+                if (hybrid.sendAssetViaL2cap(meta, utf8Bytes)) {
+                    runCatching {
+                        sendEnvelope(
+                            FlowSyncPayload.AssetResponse(
+                                AssetResponsePayload(
+                                    requestId = request.requestId,
+                                    kind = request.kind,
+                                    trackId = request.trackId,
+                                    coverUri = request.coverUri,
+                                    found = true,
+                                    deliveredViaL2cap = true,
+                                    mimeType = "text/plain; charset=utf-8"
+                                )
+                            )
+                        )
+                    }
+                    return
+                }
+            }
+            runCatching {
+                sendEnvelope(
+                    FlowSyncPayload.AssetResponse(
+                        AssetResponsePayload(
+                            requestId = request.requestId,
+                            kind = request.kind,
+                            trackId = request.trackId,
+                            coverUri = request.coverUri,
+                            found = true,
+                            deliveredViaL2cap = false,
+                            mimeType = "text/plain; charset=utf-8",
+                            textContent = text
+                        )
+                    )
+                )
+            }
+            return
+        }
+
+        // Cover / CoverThumb
+        val useL2cap = channel == FlowSyncChannelKind.BLE && request.preferL2cap && hybrid?.canUseL2cap == true
+        val isBleWithoutL2cap = channel == FlowSyncChannelKind.BLE && !useL2cap
+        val prepared = mgr.prepareCoverForRequest(request, isBleWithoutL2cap = isBleWithoutL2cap)
+        if (prepared == null) {
+            runCatching {
+                sendEnvelope(
+                    FlowSyncPayload.AssetResponse(
+                        AssetResponsePayload(
+                            requestId = request.requestId,
+                            kind = request.kind,
+                            trackId = request.trackId,
+                            coverUri = request.coverUri,
+                            found = false,
+                            errorReason = "NOT_FOUND"
+                        )
+                    )
+                )
+            }
+            return
+        }
+
+        if (useL2cap && hybrid != null) {
+            val meta = L2capAssetMeta(
+                requestId = request.requestId,
+                kind = request.kind,
+                trackId = request.trackId,
+                coverUri = request.coverUri,
+                mimeType = prepared.mimeType
+            )
+            if (hybrid.sendAssetViaL2cap(meta, prepared.jpegBytes)) {
+                runCatching {
+                    sendEnvelope(
+                        FlowSyncPayload.AssetResponse(
+                            AssetResponsePayload(
+                                requestId = request.requestId,
+                                kind = request.kind,
+                                trackId = request.trackId,
+                                coverUri = request.coverUri,
+                                found = true,
+                                deliveredViaL2cap = true,
+                                mimeType = prepared.mimeType
+                            )
+                        )
+                    )
+                }
+                return
+            }
+            // Fallback to 192px <= 14 KB GATT if L2CAP failed to open
+            val gattPrepared = mgr.prepareCoverForRequest(request, isBleWithoutL2cap = true)
+            if (gattPrepared != null) {
+                runCatching {
+                    sendEnvelope(
+                        FlowSyncPayload.AssetResponse(
+                            AssetResponsePayload(
+                                requestId = request.requestId,
+                                kind = request.kind,
+                                trackId = request.trackId,
+                                coverUri = request.coverUri,
+                                found = true,
+                                deliveredViaL2cap = false,
+                                mimeType = gattPrepared.mimeType,
+                                dataBase64 = Base64.getEncoder().encodeToString(gattPrepared.jpegBytes)
+                            )
+                        )
+                    )
+                }
+            } else {
+                runCatching {
+                    sendEnvelope(
+                        FlowSyncPayload.AssetResponse(
+                            AssetResponsePayload(
+                                requestId = request.requestId,
+                                kind = request.kind,
+                                trackId = request.trackId,
+                                coverUri = request.coverUri,
+                                found = false,
+                                errorReason = "TOO_LARGE"
+                            )
+                        )
+                    )
+                }
+            }
+            return
+        }
+
+        runCatching {
+            sendEnvelope(
+                FlowSyncPayload.AssetResponse(
+                    AssetResponsePayload(
+                        requestId = request.requestId,
+                        kind = request.kind,
+                        trackId = request.trackId,
+                        coverUri = request.coverUri,
+                        found = true,
+                        deliveredViaL2cap = false,
+                        mimeType = prepared.mimeType,
+                        dataBase64 = Base64.getEncoder().encodeToString(prepared.jpegBytes)
+                    )
+                )
+            )
+        }
+    }
+
+    private fun prefetchRemoteCoverIfNeeded(trackId: String, coverUri: String?) {
+        val mgr = assetManager ?: return
+        if (coverUri.isNullOrBlank()) return
+        scope.launch {
+            val url = YMCoverURLBuilder.buildUrl(coverUri, YMCoverSize.ARTWORK)
+            val hasDiskCache = url != null && runCatching {
+                flowImagePipeline?.imageLoader?.value?.diskCache?.openSnapshot(url)?.use { true }
+            }.getOrNull() == true
+            if (hasDiskCache) return@launch
+
+            val preferL2cap = _activeChannel.value == FlowSyncChannelKind.BLE &&
+                (transport as? HybridFlowSyncTransport)?.canUseL2cap == true
+            val bytes = mgr.fetchCoverFromPeer(
+                trackId = trackId,
+                coverUri = coverUri,
+                preferL2cap = preferL2cap
+            )
+            if (bytes != null) {
+                flowImagePipeline?.notifyPeerCoverUpdated()
+                if (lastRemoteSnapshot?.currentTrack?.id?.let { OfflineTrackID.clean(it) } ==
+                    OfflineTrackID.clean(trackId)
+                ) {
+                    activeRemoteSyncPlayer?.updateCurrentTrackArtwork(trackId, bytes)
+                }
+            }
+        }
+    }
+
     private fun observeDiscoveredPeers() {
         scope.launch {
-            discoveryManager.discoveredPeers.collect { peers ->
+            discoveredPeers.collect { peers ->
                 if (!latestSettings.flowSyncEnabled) return@collect
                 val compatible = peers.filter { it.matchesAccount }
                 if (compatible.isEmpty()) return@collect
@@ -317,7 +702,8 @@ class FlowSyncCoordinator internal constructor(
 
                 val endpoint = pairedPeer.toEndpoint()
                 val prev = lastConnectedEndpoint
-                val changed = prev == null || prev.host != endpoint.host || prev.port != endpoint.port
+                val hasValidLan = endpoint.host.isNotBlank() && endpoint.port > 0
+                val changed = hasValidLan && (prev == null || prev.host != endpoint.host || prev.port != endpoint.port)
                 if (changed) {
                     lastConnectedEndpoint = endpoint
                     settingsDataStore.savePreferredMacEndpoint(
@@ -327,16 +713,29 @@ class FlowSyncCoordinator internal constructor(
                         port = endpoint.port,
                         macAddress = endpoint.macAddress ?: prev?.macAddress
                     )
+                } else if (lastConnectedEndpoint == null) {
+                    lastConnectedEndpoint = endpoint
                 }
 
                 val client = transport as? FlowSyncClient
+                val hybrid = transport as? HybridFlowSyncTransport
                 val st = transport.state.value
+                val needsInitialBleConnect = !pairedPeer.bleAddress.isNullOrBlank() &&
+                    hybrid?.currentBleAddress().isNullOrBlank() &&
+                    st is FlowSyncTransportState.Reconnecting
                 if (_connectedPeer.value == null &&
-                    (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed)
+                    (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed || needsInitialBleConnect)
                 ) {
-                    runCatching { transport.connect(endpoint) }
-                } else {
+                    runCatching {
+                        if (hybrid != null) {
+                            hybrid.connectWithOptionalBleAddress(endpoint, pairedPeer.bleAddress)
+                        } else {
+                            transport.connect(endpoint)
+                        }
+                    }
+                } else if (hasValidLan) {
                     client?.updateEndpointAndReconnectIfNeeded(endpoint)
+                    hybrid?.updateEndpointAndReconnectIfNeeded(endpoint)
                 }
             }
         }
@@ -361,15 +760,73 @@ class FlowSyncCoordinator internal constructor(
         activeRemoteSyncPlayer = null
     }
 
+    fun onAppForegrounded() {
+        if (!latestSettings.flowSyncEnabled) return
+        bleDiscoveryManager?.refreshPermissionStatus()
+        val st = transport.state.value
+        if (_connectedPeer.value == null && pairedPeers.value.isNotEmpty() &&
+            (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed)
+        ) {
+            val targetPeer = pairedPeers.value.firstOrNull {
+                it.peerDeviceId == latestSettings.flowSyncPreferredMacDeviceId
+            } ?: pairedPeers.value.first()
+            connectToPairedPeer(targetPeer)
+        } else {
+            (transport as? FlowSyncClient)?.probeOrReconnectNow()
+            (transport as? HybridFlowSyncTransport)?.probeOrReconnectNow()
+        }
+        if (_connectedPeer.value == null && pairedPeers.value.isNotEmpty()) {
+            val uid = authService.currentUserId()
+            if (latestSettings.flowSyncTransportMode != FlowSyncTransportMode.BLE_ONLY) {
+                discoveryManager.startDiscovery(
+                    ownerUid = uid,
+                    autoStopAfterMs = 15_000L
+                )
+            }
+            if (latestSettings.flowSyncTransportMode != FlowSyncTransportMode.LAN_ONLY) {
+                bleDiscoveryManager?.startDiscovery(
+                    ownerUid = uid,
+                    autoStopAfterMs = 15_000L
+                )
+            }
+        }
+        if (isRemoteControlled) {
+            sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
+            lastRemoteSnapshot?.let { snap ->
+                activeRemoteSyncPlayer?.updateFromSnapshot(
+                    snapshot = snap,
+                    compensatedPositionMs = currentInterpolatedPositionMs(),
+                    preserveVolume = elapsedRealtimeMsProvider() < volumeLockUntilElapsedMs
+                )
+            }
+        }
+    }
+
     // MARK: - Discovery & Connection Controls
+
+    fun refreshBlePermissionStatus() {
+        bleDiscoveryManager?.refreshPermissionStatus()
+    }
 
     fun startDiscovery() {
         val uid = authService.currentUserId()
-        discoveryManager.startDiscovery(ownerUid = uid)
+        if (latestSettings.flowSyncTransportMode != FlowSyncTransportMode.BLE_ONLY) {
+            discoveryManager.startDiscovery(ownerUid = uid)
+        }
+        if (latestSettings.flowSyncTransportMode != FlowSyncTransportMode.LAN_ONLY) {
+            bleDiscoveryManager?.startDiscovery(ownerUid = uid)
+        }
+    }
+
+    fun reconnectOrProbe() {
+        (transport as? HybridFlowSyncTransport)?.probeOrReconnectNow()
+        (transport as? FlowSyncClient)?.probeOrReconnectNow()
+        startDiscovery()
     }
 
     fun stopDiscovery() {
         discoveryManager.stopDiscovery()
+        bleDiscoveryManager?.stopDiscovery()
     }
 
     fun pairWithPeer(peer: DiscoveredFlowSyncPeer, pin: String) {
@@ -393,7 +850,12 @@ class FlowSyncCoordinator internal constructor(
                 port = endpoint.port,
                 macAddress = endpoint.macAddress
             )
-            transport.pair(endpoint, cleanPin)
+            val hybrid = transport as? HybridFlowSyncTransport
+            if (hybrid != null) {
+                hybrid.pairWithOptionalBleAddress(endpoint, cleanPin, peer.bleAddress)
+            } else {
+                transport.pair(endpoint, cleanPin)
+            }
         }
     }
 
@@ -417,7 +879,66 @@ class FlowSyncCoordinator internal constructor(
                 port = endpoint.port,
                 macAddress = endpoint.macAddress
             )
-            transport.connect(endpoint)
+            val hybrid = transport as? HybridFlowSyncTransport
+            if (hybrid != null) {
+                hybrid.connectWithOptionalBleAddress(endpoint, peer.bleAddress)
+            } else {
+                transport.connect(endpoint)
+            }
+        }
+    }
+
+    fun connectToPairedPeer(
+        peer: PairedPeerRecord,
+        preferredChannel: FlowSyncChannelKind? = null
+    ) {
+        _lastErrorMessage.value = null
+        val discovered = discoveredPeers.value.firstOrNull { it.deviceId == peer.peerDeviceId }
+        val savedHost = if (latestSettings.flowSyncPreferredMacDeviceId == peer.peerDeviceId) {
+            latestSettings.flowSyncPreferredMacHost.orEmpty()
+        } else {
+            ""
+        }
+        val savedPort = if (latestSettings.flowSyncPreferredMacDeviceId == peer.peerDeviceId &&
+            latestSettings.flowSyncPreferredMacPort > 0
+        ) {
+            latestSettings.flowSyncPreferredMacPort
+        } else {
+            47821
+        }
+        val uidHash = FlowSyncCrypto.computeUidHash(authService.currentUserId())
+        val endpoint = discovered?.toEndpoint() ?: FlowSyncEndpoint(
+            deviceId = peer.peerDeviceId,
+            displayName = peer.peerName,
+            host = savedHost,
+            port = savedPort,
+            uidHash = uidHash,
+            macAddress = peer.peerMacAddress
+        )
+        lastConnectedEndpoint = endpoint
+        scope.launch {
+            if (endpoint.host.isNotBlank() && endpoint.port > 0) {
+                settingsDataStore.savePreferredMacEndpoint(
+                    deviceId = endpoint.deviceId,
+                    name = endpoint.displayName,
+                    host = endpoint.host,
+                    port = endpoint.port,
+                    macAddress = endpoint.macAddress
+                )
+            }
+            val hybrid = transport as? HybridFlowSyncTransport
+            if (hybrid != null) {
+                if (preferredChannel == FlowSyncChannelKind.BLE) {
+                    hybrid.connectWithOptionalBleAddress(endpoint.copy(host = ""), discovered?.bleAddress)
+                } else {
+                    hybrid.connectWithOptionalBleAddress(endpoint, discovered?.bleAddress)
+                    if (preferredChannel == FlowSyncChannelKind.LAN) {
+                        hybrid.forceSwitchChannel(FlowSyncChannelKind.LAN)
+                    }
+                }
+            } else {
+                transport.connect(endpoint)
+            }
         }
     }
 
@@ -477,10 +998,19 @@ class FlowSyncCoordinator internal constructor(
 
     fun onBluetoothPermissionsUpdated() {
         bluetoothHandoffManager.refreshPermissionStatus()
+        bleDiscoveryManager?.refreshPermissionStatus()
         scope.launch {
             rebuildSharedAudioPool()
             if (_connectedPeer.value != null) {
                 sendAudioPoolSnapshot()
+            } else if (latestSettings.flowSyncEnabled && pairedPeers.value.isNotEmpty()) {
+                val st = transport.state.value
+                if (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed) {
+                    val targetPeer = pairedPeers.value.firstOrNull {
+                        it.peerDeviceId == latestSettings.flowSyncPreferredMacDeviceId
+                    } ?: pairedPeers.value.first()
+                    connectToPairedPeer(targetPeer)
+                }
             }
         }
     }
@@ -494,6 +1024,7 @@ class FlowSyncCoordinator internal constructor(
     fun initiateHandoffToMac(overrideHeadphoneMode: HeadphoneMode? = null) {
         if (isRemoteControlled) return
         if (_handoffState.value.isInProgress) return
+        (transport as? HybridFlowSyncTransport)?.closeL2capForHandoff()
 
         _lastErrorMessage.value = null
         _nonFatalBannerMessage.value = null
@@ -576,6 +1107,7 @@ class FlowSyncCoordinator internal constructor(
     fun initiateHandoffToLocal() {
         if (isLocalOwner) return
         if (_handoffState.value.isInProgress) return
+        (transport as? HybridFlowSyncTransport)?.closeL2capForHandoff()
         val peer = _connectedPeer.value ?: run {
             _lastErrorMessage.value = "Mac не подключён"
             return
@@ -685,15 +1217,24 @@ class FlowSyncCoordinator internal constructor(
 
         return withTimeoutOrNull(config.wolWaitTimeoutMs) {
             while (_connectedPeer.value == null) {
-                val discovered = discoveryManager.compatiblePeers()
+                val discovered = discoveredPeers.value
+                    .filter { it.matchesAccount }
                     .firstOrNull { it.deviceId == paired.peerDeviceId || keyStore.getPeer(it.deviceId) != null }
                 if (discovered != null) {
                     val endpoint = discovered.toEndpoint()
                     val st = transportState.value
+                    val hybrid = transport as? HybridFlowSyncTransport
                     if (st is FlowSyncTransportState.Stopped || st is FlowSyncTransportState.Failed) {
-                        runCatching { transport.connect(endpoint) }
-                    } else {
+                        runCatching {
+                            if (hybrid != null) {
+                                hybrid.connectWithOptionalBleAddress(endpoint, discovered.bleAddress)
+                            } else {
+                                transport.connect(endpoint)
+                            }
+                        }
+                    } else if (endpoint.host.isNotBlank() && endpoint.port > 0) {
                         (transport as? FlowSyncClient)?.updateEndpointAndReconnectIfNeeded(endpoint)
+                        hybrid?.updateEndpointAndReconnectIfNeeded(endpoint)
                     }
                 }
                 delay(200L)
@@ -704,14 +1245,35 @@ class FlowSyncCoordinator internal constructor(
 
     // MARK: - PlaybackRemoteDelegate & RemoteSyncPlayerDelegate
 
+    private fun isCriticalCommand(action: FlowSyncCommandAction): Boolean = when (action) {
+        FlowSyncCommandAction.PLAY,
+        FlowSyncCommandAction.PAUSE,
+        FlowSyncCommandAction.TOGGLE_PLAY_PAUSE,
+        FlowSyncCommandAction.NEXT,
+        FlowSyncCommandAction.PREVIOUS,
+        FlowSyncCommandAction.PLAY_QUEUE_INDEX,
+        FlowSyncCommandAction.START_WAVE -> true
+        else -> false
+    }
+
     override fun onRemoteCommand(command: CommandPayload) {
-        if (!isRemoteControlled || _connectedPeer.value == null) return
+        if (!isRemoteControlled) return
+        val critical = isCriticalCommand(command.action)
+        if (_connectedPeer.value == null && (!critical || !latestSettings.flowSyncEnabled || pairedPeers.value.isEmpty())) {
+            return
+        }
         val now = elapsedRealtimeMsProvider()
         if (command.action == FlowSyncCommandAction.SET_VOLUME ||
             command.action == FlowSyncCommandAction.ADJUST_VOLUME
         ) {
+            volumeLockUntilElapsedMs = now + config.volumeLockDurationMs
+            val volumeThrottle = if (_activeChannel.value == FlowSyncChannelKind.BLE) {
+                maxOf(config.volumeThrottleMs, 150L)
+            } else {
+                config.volumeThrottleMs
+            }
             val elapsed = now - lastVolumeSentElapsedMs
-            if (elapsed < config.volumeThrottleMs) {
+            if (elapsed < volumeThrottle) {
                 val existing = pendingThrottledVolumeCommand
                 pendingThrottledVolumeCommand = if (
                     command.action == FlowSyncCommandAction.ADJUST_VOLUME &&
@@ -722,7 +1284,7 @@ class FlowSyncCoordinator internal constructor(
                     command
                 }
                 if (volumeThrottleFlushJob?.isActive != true) {
-                    val waitMs = (config.volumeThrottleMs - elapsed).coerceAtLeast(10L)
+                    val waitMs = (volumeThrottle - elapsed).coerceAtLeast(10L)
                     volumeThrottleFlushJob = scope.launch {
                         delay(waitMs)
                         volumeThrottleFlushJob = null
@@ -738,7 +1300,42 @@ class FlowSyncCoordinator internal constructor(
             volumeThrottleFlushJob = null
             lastVolumeSentElapsedMs = now
         }
+        if (critical) {
+            sendCommandWithAckRetry(command)
+        } else {
+            scope.launch {
+                runCatching { sendEnvelope(FlowSyncPayload.Command(command)) }
+            }
+        }
+    }
+
+    private fun sendCommandWithAckRetry(command: CommandPayload) {
+        val seq = criticalCommandSeq.compute(command.action) { _, prev -> (prev ?: 0L) + 1L } ?: 1L
         scope.launch {
+            val ack = if (_connectedPeer.value != null) {
+                runCatching {
+                    sendEnvelopeAndAwaitAck(FlowSyncPayload.Command(command), timeoutMs = 2_000L)
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (ack != null) return@launch
+            if (criticalCommandSeq[command.action] != seq || !isRemoteControlled) return@launch
+
+            (transport as? FlowSyncClient)?.probeOrReconnectNow()
+            (transport as? HybridFlowSyncTransport)?.probeOrReconnectNow()
+            val reconnected = withTimeoutOrNull(3_000L) {
+                if (transport.state.value is FlowSyncTransportState.Connected && _connectedPeer.value != null) {
+                    true
+                } else {
+                    transport.state.first { it is FlowSyncTransportState.Connected }
+                    _connectedPeer.first { it != null }
+                    true
+                }
+            } == true
+            if (!reconnected) return@launch
+            if (criticalCommandSeq[command.action] != seq || !isRemoteControlled) return@launch
+
             runCatching { sendEnvelope(FlowSyncPayload.Command(command)) }
         }
     }
@@ -756,11 +1353,16 @@ class FlowSyncCoordinator internal constructor(
         )
         activeRemoteSyncPlayer?.updateInterpolatedPosition(safePos)
 
+        val seekThrottle = if (_activeChannel.value == FlowSyncChannelKind.BLE) {
+            maxOf(config.seekThrottleMs, 250L)
+        } else {
+            config.seekThrottleMs
+        }
         val elapsed = now - lastSeekSentElapsedMs
-        if (elapsed < config.seekThrottleMs) {
+        if (elapsed < seekThrottle) {
             pendingThrottledSeekCommand = CommandPayload.seek(safePos)
             if (seekThrottleFlushJob?.isActive != true) {
-                val waitMs = (config.seekThrottleMs - elapsed).coerceAtLeast(10L)
+                val waitMs = (seekThrottle - elapsed).coerceAtLeast(10L)
                 seekThrottleFlushJob = scope.launch {
                     delay(waitMs)
                     seekThrottleFlushJob = null
@@ -825,7 +1427,25 @@ class FlowSyncCoordinator internal constructor(
 
     private suspend fun handleTransportEvent(event: FlowSyncTransportEvent) {
         when (event) {
-            is FlowSyncTransportEvent.StateChanged -> Unit
+            is FlowSyncTransportEvent.StateChanged -> {
+                val st = event.state
+                if (st is FlowSyncTransportState.Reconnecting &&
+                    st.attempt >= 2 &&
+                    st.attempt % 2 == 0 &&
+                    latestSettings.flowSyncEnabled
+                ) {
+                    if (latestSettings.flowSyncTransportMode != FlowSyncTransportMode.BLE_ONLY) {
+                        discoveryManager.startDiscovery(
+                            ownerUid = authService.currentUserId(),
+                            autoStopAfterMs = 15_000L
+                        )
+                    }
+                }
+            }
+
+            is FlowSyncTransportEvent.ActiveChannelChanged -> {
+                _activeChannel.value = event.channel
+            }
 
             is FlowSyncTransportEvent.PeerPaired -> Unit
 
@@ -881,6 +1501,22 @@ class FlowSyncCoordinator internal constructor(
                 _lastErrorMessage.value = "Ошибка авторизации: ${event.reason}"
                 handleDisconnectedCleanup(restoreLocalIfRemote = true)
             }
+
+            is FlowSyncTransportEvent.L2capAssetReceived -> {
+                assetManager?.handleIncomingL2capAsset(event.meta, event.data)
+                if (event.meta.kind == FlowSyncAssetKind.COVER || event.meta.kind == FlowSyncAssetKind.COVER_THUMB) {
+                    flowImagePipeline?.notifyPeerCoverUpdated()
+                    if (lastRemoteSnapshot?.currentTrack?.id?.let { OfflineTrackID.clean(it) } ==
+                        OfflineTrackID.clean(event.meta.trackId)
+                    ) {
+                        activeRemoteSyncPlayer?.updateCurrentTrackArtwork(event.meta.trackId, event.data)
+                    }
+                }
+            }
+
+            is FlowSyncTransportEvent.L2capAssetFailed -> {
+                assetManager?.handleIncomingL2capError(event.requestId, event.reason)
+            }
         }
     }
 
@@ -912,6 +1548,7 @@ class FlowSyncCoordinator internal constructor(
             is FlowSyncPayload.StateSync -> {
                 if (!revisionGuard.shouldAccept(envelope.stateRevision)) return
                 stateRevision = maxOf(stateRevision, envelope.stateRevision)
+                (transport as? HybridFlowSyncTransport)?.updateKnownRevision(stateRevision)
                 (transport as? FlowSyncClient)?.updateKnownRevision(stateRevision)
 
                 val snap = payload.value
@@ -930,6 +1567,7 @@ class FlowSyncCoordinator internal constructor(
             }
 
             is FlowSyncPayload.HandoffPrepare -> {
+                (transport as? HybridFlowSyncTransport)?.closeL2capForHandoff()
                 handleIncomingHandoffPrepare(payload.value, peerId)
             }
 
@@ -964,6 +1602,31 @@ class FlowSyncCoordinator internal constructor(
 
             is FlowSyncPayload.Error -> {
                 _lastErrorMessage.value = payload.value.message
+            }
+
+            is FlowSyncPayload.AssetRequest -> {
+                scope.launch {
+                    handleIncomingAssetRequest(payload.value)
+                }
+            }
+
+            is FlowSyncPayload.AssetResponse -> {
+                assetManager?.handleIncomingAssetResponse(payload.value)
+                val resp = payload.value
+                if (resp.found && !resp.deliveredViaL2cap &&
+                    (resp.kind == FlowSyncAssetKind.COVER || resp.kind == FlowSyncAssetKind.COVER_THUMB) &&
+                    !resp.dataBase64.isNullOrBlank()
+                ) {
+                    flowImagePipeline?.notifyPeerCoverUpdated()
+                    if (lastRemoteSnapshot?.currentTrack?.id?.let { OfflineTrackID.clean(it) } ==
+                        OfflineTrackID.clean(resp.trackId)
+                    ) {
+                        val bytes = runCatching { Base64.getDecoder().decode(resp.dataBase64) }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            activeRemoteSyncPlayer?.updateCurrentTrackArtwork(resp.trackId, bytes)
+                        }
+                    }
+                }
             }
 
             else -> Unit
@@ -1007,6 +1670,7 @@ class FlowSyncCoordinator internal constructor(
         lastRemoteSnapshot = effectiveSnapshot
         val now = elapsedRealtimeMsProvider()
         val isSeekLocked = now < seekLockUntilElapsedMs
+        val isVolumeLocked = now < volumeLockUntilElapsedMs
         val compensatedMs = computeCompensatedPositionMs(
             snapshotPositionMs = effectiveSnapshot.positionMs,
             durationMs = effectiveSnapshot.durationMs,
@@ -1026,9 +1690,24 @@ class FlowSyncCoordinator internal constructor(
             snapshot = effectiveSnapshot,
             interpolatedPositionSec = effectiveMs / 1000.0,
             preserveSeekPosition = isSeekLocked,
+            preserveVolume = isVolumeLocked,
             remotePeerName = peerName
         )
-        activeRemoteSyncPlayer?.updateFromSnapshot(effectiveSnapshot, effectiveMs)
+
+        val prevTrackId = cached?.currentTrack?.id?.let { OfflineTrackID.clean(it) }
+        val nextTrack = effectiveSnapshot.currentTrack
+        val nextTrackId = nextTrack?.id?.let { OfflineTrackID.clean(it) }
+        if (prevTrackId != nextTrackId) {
+            assetManager?.cancelStaleCoverRequests(nextTrackId)
+            if (nextTrack != null && _connectedPeer.value?.capabilities?.supportsAssetTransfer == true) {
+                prefetchRemoteCoverIfNeeded(nextTrack.id, nextTrack.coverUri)
+            }
+        }
+        activeRemoteSyncPlayer?.updateFromSnapshot(
+            snapshot = effectiveSnapshot,
+            compensatedPositionMs = effectiveMs,
+            preserveVolume = isVolumeLocked
+        )
 
         effectiveSnapshot.currentTrack?.let { remoteTrackDto ->
             likesRepository.reconcileRemoteLikeState(
@@ -1595,13 +2274,29 @@ class FlowSyncCoordinator internal constructor(
 
     // MARK: - Heartbeat, Interpolation & Snapshot Builders
 
+    private fun isBleNonCriticalTrafficPausedForHandoff(): Boolean {
+        if (_activeChannel.value != FlowSyncChannelKind.BLE) return false
+        if (_handoffState.value.isInProgress) return true
+        val lastCompleted = lastBtHandoffCompletedAtMs
+        return lastCompleted > 0L && (elapsedRealtimeMsProvider() - lastCompleted) < 1_000L
+    }
+
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
         if (config.heartbeatIntervalMs <= 0L) return
         heartbeatJob = scope.launch {
             while (isActive) {
-                delay(config.heartbeatIntervalMs)
-                if (isLocalOwner && playbackController.isPlaying.value && _connectedPeer.value != null) {
+                val intervalMs = if (_activeChannel.value == FlowSyncChannelKind.BLE) {
+                    maxOf(config.heartbeatIntervalMs, 5_000L)
+                } else {
+                    config.heartbeatIntervalMs
+                }
+                delay(intervalMs)
+                if (isLocalOwner &&
+                    playbackController.isPlaying.value &&
+                    _connectedPeer.value != null &&
+                    !isBleNonCriticalTrafficPausedForHandoff()
+                ) {
                     broadcastStateIfOwner(includeQueueWindow = false)
                 }
             }
@@ -1668,11 +2363,14 @@ class FlowSyncCoordinator internal constructor(
         val shouldInclude = includeQueueWindow ||
             (playbackController.queueVersion != lastPublishedQueueVersion) ||
             shiftedOutsideWindow
+        val isBle = _activeChannel.value == FlowSyncChannelKind.BLE
         val snap = playbackController.buildPlaybackSnapshot(
             ownerId = owner,
             likedTrackIds = likesRepository.likedTrackIds.value,
             rotorState = rotorDto,
-            includeQueueWindow = shouldInclude
+            includeQueueWindow = shouldInclude,
+            queueWindowBack = if (isBle) FlowSyncConstants.BLE_QUEUE_WINDOW_BACK else FlowSyncConstants.QUEUE_WINDOW_BACK,
+            queueWindowAhead = if (isBle) FlowSyncConstants.BLE_QUEUE_WINDOW_AHEAD else FlowSyncConstants.QUEUE_WINDOW_AHEAD
         )
         if (shouldInclude) {
             lastPublishedQueueVersion = playbackController.queueVersion
@@ -1708,6 +2406,7 @@ class FlowSyncCoordinator internal constructor(
             payload = payload
         )
         (transport as? FlowSyncClient)?.updateKnownRevision(stateRevision)
+        (transport as? HybridFlowSyncTransport)?.updateKnownRevision(stateRevision)
         transport.send(env)
         return env.msgId
     }
@@ -1737,6 +2436,7 @@ class FlowSyncCoordinator internal constructor(
         pendingThrottledVolumeCommand = null
         pendingMacAudioOutputAfterHandoff = null
         _connectedPeer.value = null
+        _activeChannel.value = FlowSyncChannelKind.NONE
         remoteAudioDevices = emptyList()
         scope.launch { rebuildSharedAudioPool() }
         stopInterpolationLoop()
@@ -1764,6 +2464,7 @@ class FlowSyncCoordinator internal constructor(
             settingsDataStore.settingsFlow.collect { newSettings ->
                 val prev = latestSettings
                 latestSettings = newSettings
+                _transportMode.value = newSettings.flowSyncTransportMode
 
                 if (newSettings.flowSyncPauseMacOnCall && !prev.flowSyncPauseMacOnCall) {
                     startCallMonitoringIfNeeded()
@@ -1771,8 +2472,13 @@ class FlowSyncCoordinator internal constructor(
                     callStateMonitor.stopMonitoring()
                 }
 
+                if (newSettings.flowSyncTransportMode != prev.flowSyncTransportMode) {
+                    (transport as? HybridFlowSyncTransport)?.setTransportMode(newSettings.flowSyncTransportMode)
+                }
+
                 if (!newSettings.flowSyncEnabled && prev.flowSyncEnabled) {
                     discoveryManager.stopDiscovery()
+                    bleDiscoveryManager?.stopDiscovery()
                     transport.disconnect("FLOWSYNC_DISABLED")
                     handleDisconnectedCleanup(restoreLocalIfRemote = true)
                 }
@@ -1805,8 +2511,11 @@ class FlowSyncCoordinator internal constructor(
 
     override suspend fun onSessionAuthenticated(uid: String) {
         discoveryManager.updateLocalUid(uid)
+        bleDiscoveryManager?.updateLocalUid(uid)
         savedWavePresetStore.loadIfNeeded(uid)
         val settings = settingsDataStore.current()
+        _transportMode.value = settings.flowSyncTransportMode
+        (transport as? HybridFlowSyncTransport)?.setTransportMode(settings.flowSyncTransportMode)
         if (!settings.flowSyncEnabled) return
         if (settings.flowSyncPauseMacOnCall) {
             startCallMonitoringIfNeeded()
@@ -1815,14 +2524,14 @@ class FlowSyncCoordinator internal constructor(
         val preferredHost = settings.flowSyncPreferredMacHost
         val preferredPort = settings.flowSyncPreferredMacPort
         if (!preferredId.isNullOrBlank() &&
-            !preferredHost.isNullOrBlank() &&
-            preferredPort > 0 &&
-            keyStore.getPeer(preferredId) != null
+            keyStore.getPeer(preferredId) != null &&
+            ((!preferredHost.isNullOrBlank() && preferredPort > 0) ||
+                settings.flowSyncTransportMode != FlowSyncTransportMode.LAN_ONLY)
         ) {
             val endpoint = FlowSyncEndpoint(
                 deviceId = preferredId,
                 displayName = settings.flowSyncPreferredMacName ?: "Mac",
-                host = preferredHost,
+                host = preferredHost.orEmpty(),
                 port = preferredPort,
                 uidHash = FlowSyncCrypto.computeUidHash(uid),
                 macAddress = settings.flowSyncPreferredMacAddress
@@ -1835,6 +2544,8 @@ class FlowSyncCoordinator internal constructor(
     override suspend fun onSessionSignOut() {
         discoveryManager.stopDiscovery()
         discoveryManager.updateLocalUid(null)
+        bleDiscoveryManager?.stopDiscovery()
+        bleDiscoveryManager?.updateLocalUid(null)
         callStateMonitor.stopMonitoring()
         runCatching { transport.disconnect("SESSION_SIGN_OUT") }
         handleDisconnectedCleanup(restoreLocalIfRemote = true)
@@ -1844,6 +2555,7 @@ class FlowSyncCoordinator internal constructor(
 
     suspend fun sendSavedWavesSnapshot(explicitUid: String? = null) {
         if (_connectedPeer.value == null) return
+        if (isBleNonCriticalTrafficPausedForHandoff()) return
         val uid = explicitUid ?: authService.currentUserId()
         if (uid.isNullOrBlank()) return
         val payload = savedWavePresetStore.exportSyncPayload(uid)
@@ -2100,7 +2812,10 @@ class FlowSyncCoordinator internal constructor(
             if (localSnapshot.isPlaying && remoteSnapshot.isPlaying) {
                 val localPlayAt = localSnapshot.lastPlayActionAtMs ?: 0L
                 val remotePlayAt = remoteSnapshot.lastPlayActionAtMs ?: 0L
-                return if (localPlayAt > remotePlayAt) localDeviceId else remoteDeviceId
+                if (localPlayAt != remotePlayAt) {
+                    return if (localPlayAt > remotePlayAt) localDeviceId else remoteDeviceId
+                }
+                return if (localDeviceId <= remoteDeviceId) localDeviceId else remoteDeviceId
             }
             if (remoteSnapshot.isPlaying && !localSnapshot.isPlaying) {
                 return remoteDeviceId
@@ -2110,12 +2825,15 @@ class FlowSyncCoordinator internal constructor(
             }
             val localPlayAt = localSnapshot.lastPlayActionAtMs ?: 0L
             val remotePlayAt = remoteSnapshot.lastPlayActionAtMs ?: 0L
-            if (remotePlayAt > localPlayAt ||
-                (remoteSnapshot.currentTrack != null && localSnapshot.currentTrack == null)
-            ) {
-                return remoteDeviceId
+            if (localPlayAt != remotePlayAt) {
+                return if (localPlayAt > remotePlayAt) localDeviceId else remoteDeviceId
             }
-            return localDeviceId
+            val localHasTrack = localSnapshot.currentTrack != null
+            val remoteHasTrack = remoteSnapshot.currentTrack != null
+            if (localHasTrack != remoteHasTrack) {
+                return if (localHasTrack) localDeviceId else remoteDeviceId
+            }
+            return if (localDeviceId <= remoteDeviceId) localDeviceId else remoteDeviceId
         }
 
         /**
@@ -2141,6 +2859,34 @@ class FlowSyncCoordinator internal constructor(
             } else {
                 raw.coerceAtLeast(0L)
             }
+        }
+
+        internal fun mergeDiscoveredPeers(
+            lanPeers: List<DiscoveredFlowSyncPeer>,
+            blePeers: List<DiscoveredFlowSyncPeer>
+        ): List<DiscoveredFlowSyncPeer> {
+            val byId = LinkedHashMap<String, DiscoveredFlowSyncPeer>()
+            for (lan in lanPeers) {
+                byId[lan.deviceId] = lan.copy(availableViaLan = true)
+            }
+            for (ble in blePeers) {
+                val existing = byId[ble.deviceId]
+                byId[ble.deviceId] = if (existing != null) {
+                    existing.copy(
+                        availableViaLan = true,
+                        availableViaBle = true,
+                        bleAddress = ble.bleAddress ?: existing.bleAddress,
+                        macAddress = existing.macAddress ?: ble.macAddress
+                    )
+                } else {
+                    ble.copy(availableViaLan = false, availableViaBle = true)
+                }
+            }
+            return byId.values.sortedWith(
+                compareByDescending<DiscoveredFlowSyncPeer> { it.matchesAccount }
+                    .thenByDescending { it.availableViaLan }
+                    .thenBy { it.displayName }
+            )
         }
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -60,8 +61,10 @@ fun CoverImage(
     val palette = FlowTheme.palette
     val context = LocalContext.current
     val density = LocalDensity.current
+    val flowPipeline = LocalFlowImagePipeline.current
     val imageLoader = LocalFlowImageLoader.current ?: SingletonImageLoader.get(context)
     val offlineStore = LocalOfflineStorageStore.current
+    val peerCoverRev = flowPipeline?.peerCoverRevision?.collectAsStateWithLifecycle()?.value ?: 0
     val resolvedShape = shape ?: remember(cornerRadius) { cachedCoverShape(cornerRadius) }
 
     val targetPx = remember(size, density) {
@@ -75,8 +78,9 @@ fun CoverImage(
         }
     }
 
-    val model: ImageRequest? = remember(coverUri, size, offlineTrackId, targetPx, enableCrossfade) {
+    val model: ImageRequest? = remember(coverUri, size, offlineTrackId, targetPx, enableCrossfade, peerCoverRev) {
         val localFile = offlineTrackId?.let { offlineStore?.resolveCoverFile(it) }
+            ?: flowPipeline?.peerCoverFileResolver?.invoke(coverUri, offlineTrackId)
         val data: Any = localFile ?: YMCoverURLBuilder.buildUrl(coverUri, size) ?: return@remember null
         ImageRequest.Builder(context)
             .data(data)

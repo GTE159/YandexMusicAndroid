@@ -1,6 +1,9 @@
 package com.flow.yandexmusic.sync
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -8,6 +11,7 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import com.flow.yandexmusic.data.auth.CurrentUserIdProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -55,7 +59,7 @@ class FlowSyncClient @Inject constructor(
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(0, TimeUnit.SECONDS)
         .build()
 
     private val _state = MutableStateFlow<FlowSyncTransportState>(FlowSyncTransportState.Stopped)
@@ -95,10 +99,23 @@ class FlowSyncClient @Inject constructor(
     private var connectionGeneration: Long = 0L
     private var reconnectJob: Job? = null
     private var pingJob: Job? = null
+    private var probeJob: Job? = null
     private var networkCallbackRegistered: Boolean = false
+    private var screenReceiverRegistered: Boolean = false
     private var wifiLock: WifiManager.WifiLock? = null
     private val connectivityManager: ConnectivityManager? =
         context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private val screenWakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                if (shouldAutoReconnect) {
+                    probeOrReconnectNow()
+                }
+            }
+        }
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -108,7 +125,7 @@ class FlowSyncClient @Inject constructor(
             scope.launch {
                 reconnectJob?.cancel()
                 reconnectAttempt = 0
-                openWebSocketInternal(endpoint, pairingPin = null)
+                openWebSocketInternal(endpoint, pairingPin = null, skipWifiCheck = true)
             }
         }
     }
@@ -124,8 +141,78 @@ class FlowSyncClient @Inject constructor(
             isAuthenticated = false
         }
         registerWifiCallbackIfNeeded()
+        registerScreenWakeReceiverIfNeeded()
         acquireWifiLockIfNeeded()
         openWebSocketInternal(endpoint, pairingPin = null)
+    }
+
+    fun probeOrReconnectNow() {
+        val targetEndpoint: FlowSyncEndpoint?
+        val ws: WebSocket?
+        val gen: Long
+        val authed: Boolean
+        val autoReconnect: Boolean
+        val currentState = _state.value
+
+        synchronized(lock) {
+            targetEndpoint = currentEndpoint
+            ws = activeWebSocket
+            gen = connectionGeneration
+            authed = isAuthenticated
+            autoReconnect = shouldAutoReconnect
+        }
+        val endpoint = targetEndpoint ?: return
+
+        if (ws != null && authed) {
+            if (probeJob?.isActive == true) return
+            probeJob = scope.launch {
+                val pingId = sendPingEnvelope(ws)
+                if (pingId == null) {
+                    ws.cancel()
+                    synchronized(lock) {
+                        if (connectionGeneration == gen && autoReconnect) {
+                            reconnectJob?.cancel()
+                            reconnectJob = null
+                            reconnectAttempt = 0
+                        }
+                    }
+                    if (shouldAutoReconnect) {
+                        openWebSocketInternal(endpoint, pairingPin = null)
+                    }
+                    return@launch
+                }
+                delay(PROBE_PONG_DEADLINE_MS)
+                val stillWaiting = pendingPings.containsKey(pingId)
+                val sameActiveSocket = synchronized(lock) {
+                    connectionGeneration == gen && activeWebSocket === ws && isAuthenticated
+                }
+                if (stillWaiting && sameActiveSocket && shouldAutoReconnect) {
+                    ws.cancel()
+                    synchronized(lock) {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        reconnectAttempt = 0
+                    }
+                    openWebSocketInternal(endpoint, pairingPin = null)
+                }
+            }
+            return
+        }
+
+        if (autoReconnect && (
+                reconnectJob != null ||
+                    currentState is FlowSyncTransportState.Reconnecting ||
+                    currentState is FlowSyncTransportState.Failed ||
+                    currentState is FlowSyncTransportState.Stopped
+                )
+        ) {
+            synchronized(lock) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectAttempt = 0
+            }
+            openWebSocketInternal(endpoint, pairingPin = null)
+        }
     }
 
     fun updateEndpointAndReconnectIfNeeded(endpoint: FlowSyncEndpoint) {
@@ -179,12 +266,15 @@ class FlowSyncClient @Inject constructor(
             reconnectJob = null
             pingJob?.cancel()
             pingJob = null
+            probeJob?.cancel()
+            probeJob = null
             pendingPings.clear()
             isAuthenticated = false
             wsToClose = activeWebSocket
             activeWebSocket = null
         }
         unregisterWifiCallback()
+        unregisterScreenWakeReceiver()
         releaseWifiLock()
         wsToClose?.close(1000, reason ?: "USER_DISCONNECT")
         updateState(FlowSyncTransportState.Stopped)
@@ -210,7 +300,51 @@ class FlowSyncClient @Inject constructor(
         lastStateRevision = maxOf(lastStateRevision, revision)
     }
 
-    private fun openWebSocketInternal(endpoint: FlowSyncEndpoint, pairingPin: String?) {
+    /**
+     * Pauses the LAN WebSocket when Wi-Fi is lost without disabling `shouldAutoReconnect`
+     * or unregistering `networkCallback`, so LAN resumes automatically when Wi-Fi returns.
+     */
+    suspend fun suspendForWifiLoss() {
+        val wsToClose: WebSocket?
+        val prevPeerId = currentEndpoint?.deviceId
+        val wasAuthed: Boolean
+        synchronized(lock) {
+            connectionGeneration += 1L
+            reconnectJob?.cancel()
+            reconnectJob = null
+            pingJob?.cancel()
+            pingJob = null
+            probeJob?.cancel()
+            probeJob = null
+            pendingPings.clear()
+            wasAuthed = isAuthenticated
+            isAuthenticated = false
+            reconnectAttempt = 0
+            wsToClose = activeWebSocket
+            activeWebSocket = null
+        }
+        releaseWifiLock()
+        wsToClose?.cancel()
+        updateState(FlowSyncTransportState.Reconnecting(attempt = 0, reason = "Ожидание Wi-Fi"))
+        if (wasAuthed) {
+            _events.tryEmit(FlowSyncTransportEvent.PeerDisconnected(prevPeerId, "WIFI_LOST", null))
+        }
+    }
+
+    private fun openWebSocketInternal(
+        endpoint: FlowSyncEndpoint,
+        pairingPin: String?,
+        skipWifiCheck: Boolean = false
+    ) {
+        if (pairingPin == null && !skipWifiCheck && context != null && !HybridFlowSyncTransport.isWifiConnected(context)) {
+            synchronized(lock) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectAttempt = 0
+            }
+            updateState(FlowSyncTransportState.Reconnecting(attempt = 0, reason = "Ожидание Wi-Fi"))
+            return
+        }
         if (!isLocalLanAddress(endpoint.host)) {
             val msg = "Отклонено небезопасное подключение вне локальной сети (${endpoint.host})"
             updateState(FlowSyncTransportState.Failed(msg))
@@ -434,6 +568,7 @@ class FlowSyncClient @Inject constructor(
         )
         shouldAutoReconnect = true
         registerWifiCallbackIfNeeded()
+        registerScreenWakeReceiverIfNeeded()
         acquireWifiLockIfNeeded()
         _events.tryEmit(FlowSyncTransportEvent.PeerPaired(peerRecord))
     }
@@ -531,6 +666,12 @@ class FlowSyncClient @Inject constructor(
 
     private fun scheduleReconnect(endpoint: FlowSyncEndpoint, reason: String?) {
         reconnectJob?.cancel()
+        if (context != null && !HybridFlowSyncTransport.isWifiConnected(context)) {
+            reconnectJob = null
+            reconnectAttempt = 0
+            updateState(FlowSyncTransportState.Reconnecting(attempt = 0, reason = "Ожидание Wi-Fi"))
+            return
+        }
         val attempt = (++reconnectAttempt)
         val delayMs = backoffDelayMs(attempt)
         updateState(FlowSyncTransportState.Reconnecting(attempt = attempt, reason = reason))
@@ -546,33 +687,67 @@ class FlowSyncClient @Inject constructor(
         pingJob?.cancel()
         pingJob = scope.launch {
             while (isActive && isAuthenticated) {
+                val prevElapsed = SystemClock.elapsedRealtime()
+                val prevUptime = SystemClock.uptimeMillis()
                 delay(PING_INTERVAL_MS)
                 if (!isActive || !isAuthenticated) break
                 val ws = activeWebSocket ?: break
                 val nowElapsed = SystemClock.elapsedRealtime()
+                val nowUptime = SystemClock.uptimeMillis()
+                val sleptMs = (nowElapsed - prevElapsed) - (nowUptime - prevUptime)
+
+                if (sleptMs > DOZE_SLEEP_THRESHOLD_MS) {
+                    // CPU slept during Doze: clear stale timestamps and send a fresh Ping with 6s deadline.
+                    pendingPings.clear()
+                    val freshId = sendPingEnvelope(ws)
+                    if (freshId == null) {
+                        ws.cancel()
+                        handleSocketFailure(currentEndpoint ?: return@launch, IllegalStateException("FlowSync ping send failed after Doze"))
+                        break
+                    }
+                    delay(POST_DOZE_PONG_DEADLINE_MS)
+                    if (!isActive || !isAuthenticated || activeWebSocket !== ws) break
+                    if (pendingPings.containsKey(freshId)) {
+                        ws.cancel()
+                        handleSocketFailure(currentEndpoint ?: return@launch, IllegalStateException("FlowSync ping timeout after Doze"))
+                        break
+                    }
+                    continue
+                }
+
                 val oldestUnansweredMs = pendingPings.values.minOrNull()?.let { nowElapsed - it } ?: 0L
                 if (oldestUnansweredMs > PING_TIMEOUT_MS) {
                     ws.cancel()
                     handleSocketFailure(currentEndpoint ?: return@launch, IllegalStateException("FlowSync ping timeout"))
                     break
                 }
-                val env = FlowSyncEnvelope.of(
-                    senderId = keyStore.localDeviceId(),
-                    stateRevision = lastStateRevision,
-                    payload = FlowSyncPayload.Ping(PingPayload(System.currentTimeMillis()))
-                )
-                pendingPings[env.msgId] = nowElapsed
-                if (pendingPings.size > 16) {
-                    val oldest = pendingPings.entries.minByOrNull { it.value }?.key
-                    if (oldest != null) pendingPings.remove(oldest)
-                }
-                val encoded = FlowSyncJson.encodeToString(FlowSyncEnvelope.serializer(), env)
-                if (!ws.send(encoded)) {
+                if (sendPingEnvelope(ws) == null) {
                     ws.cancel()
                     handleSocketFailure(currentEndpoint ?: return@launch, IllegalStateException("FlowSync ping send failed"))
                     break
                 }
             }
+        }
+    }
+
+    private fun sendPingEnvelope(ws: WebSocket): String? {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val env = FlowSyncEnvelope.of(
+            senderId = keyStore.localDeviceId(),
+            stateRevision = lastStateRevision,
+            payload = FlowSyncPayload.Ping(PingPayload(System.currentTimeMillis()))
+        )
+        pendingPings[env.msgId] = nowElapsed
+        if (pendingPings.size > 16) {
+            val oldest = pendingPings.entries.minByOrNull { it.value }?.key
+            if (oldest != null) pendingPings.remove(oldest)
+        }
+        val encoded = FlowSyncJson.encodeToString(FlowSyncEnvelope.serializer(), env)
+        return if (ws.send(encoded)) {
+            env.msgId
+        } else {
+            pendingPings.remove(env.msgId)
+            null
         }
     }
 
@@ -612,6 +787,33 @@ class FlowSyncClient @Inject constructor(
         networkCallbackRegistered = false
     }
 
+    private fun registerScreenWakeReceiverIfNeeded() {
+        val appContext = context?.applicationContext ?: return
+        if (screenReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            ContextCompat.registerReceiver(
+                appContext,
+                screenWakeReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenWakeReceiver() {
+        val appContext = context?.applicationContext ?: return
+        if (!screenReceiverRegistered) return
+        runCatching {
+            appContext.unregisterReceiver(screenWakeReceiver)
+        }
+        screenReceiverRegistered = false
+    }
+
     private fun acquireWifiLockIfNeeded() {
         val appContext = context?.applicationContext ?: return
         runCatching {
@@ -645,6 +847,9 @@ class FlowSyncClient @Inject constructor(
     companion object {
         const val PING_INTERVAL_MS = 15_000L
         const val PING_TIMEOUT_MS = 35_000L
+        private const val DOZE_SLEEP_THRESHOLD_MS = 3_000L
+        private const val POST_DOZE_PONG_DEADLINE_MS = 6_000L
+        private const val PROBE_PONG_DEADLINE_MS = 2_500L
         private val BACKOFF_STEPS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
         fun backoffDelayMs(attempt: Int): Long {

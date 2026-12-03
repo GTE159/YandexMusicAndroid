@@ -634,7 +634,7 @@ class CrossfadeOrchestrator @Inject constructor(
                 val invalidResponse = generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()
-                if (invalidResponse != null && invalidResponse.responseCode in setOf(401, 403, 404, 410)) {
+                if (invalidResponse != null && invalidResponse.responseCode in setOf(401, 403, 404, 410, 416)) {
                     return C.TIME_UNSET
                 }
                 return (loadErrorInfo.errorCount * 750L).coerceAtMost(4_000L)

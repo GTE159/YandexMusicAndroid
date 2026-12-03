@@ -504,6 +504,7 @@ fun FullPlayerSheet(
                     track = activeTrack,
                     playbackController = playbackController,
                     catalogRepository = catalogRepository,
+                    flowSyncCoordinator = flowSyncCoordinator,
                     progressTracker = playbackController.progressTracker,
                     onSeekToSeconds = playbackController::seekToSeconds
                 )
@@ -1018,6 +1019,7 @@ private fun LyricsTab(
     track: YMTrack,
     playbackController: PlaybackController,
     catalogRepository: CatalogRepository,
+    flowSyncCoordinator: FlowSyncCoordinator,
     progressTracker: PlaybackProgressTracker,
     onSeekToSeconds: (Double) -> Unit
 ) {
@@ -1025,14 +1027,18 @@ private fun LyricsTab(
     val isPlaying by playbackController.isPlaying.collectAsStateWithLifecycle()
     val isRemote by playbackController.isRemoteControlledFlow.collectAsStateWithLifecycle()
     val remoteOwner by playbackController.remoteOwnerName.collectAsStateWithLifecycle()
+    val connectedPeer by flowSyncCoordinator.connectedPeer.collectAsStateWithLifecycle()
+    val activeChannel by flowSyncCoordinator.activeChannel.collectAsStateWithLifecycle()
     var synced by remember(track.cleanTrackId) { mutableStateOf<YMSyncedLyrics?>(null) }
     var plainText by remember(track.cleanTrackId) { mutableStateOf<String?>(null) }
     var isLoading by remember(track.cleanTrackId) { mutableStateOf(true) }
 
-    LaunchedEffect(track.cleanTrackId) {
+    LaunchedEffect(track.cleanTrackId, connectedPeer?.peerId, activeChannel) {
+        if (synced != null || !plainText.isNullOrBlank()) {
+            isLoading = false
+            return@LaunchedEffect
+        }
         isLoading = true
-        synced = null
-        plainText = null
         val lrc = runCatching { catalogRepository.fetchTrackLyricsLRC(track.cleanTrackId) }.getOrNull()
         if (lrc != null && !lrc.isEmpty) {
             synced = lrc
@@ -1143,7 +1149,7 @@ private fun LyricsTab(
                                 label = "lyricColor"
                             )
                             val lineScale by animateFloatAsState(
-                                targetValue = if (isActive) 1.12f else 0.94f,
+                                targetValue = if (isActive) 1.06f else 0.94f,
                                 animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
                                 label = "lyricScale"
                             )
@@ -1166,7 +1172,7 @@ private fun LyricsTab(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable { onSeekToSeconds(line.time) }
-                                    .padding(start = 6.dp, end = 24.dp, top = 5.dp, bottom = 5.dp)
+                                    .padding(start = 6.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)
                                     .graphicsLayer {
                                         scaleX = lineScale
                                         scaleY = lineScale

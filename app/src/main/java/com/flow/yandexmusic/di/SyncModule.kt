@@ -1,10 +1,10 @@
 package com.flow.yandexmusic.di
 
 import com.flow.yandexmusic.data.auth.SessionLifecycleListener
-import com.flow.yandexmusic.sync.FlowSyncClient
 import com.flow.yandexmusic.sync.FlowSyncCoordinator
 import com.flow.yandexmusic.sync.FlowSyncTransport
 import com.flow.yandexmusic.sync.FlowSyncVaultStorage
+import com.flow.yandexmusic.sync.HybridFlowSyncTransport
 import com.flow.yandexmusic.sync.SecureVaultFlowSyncStorage
 import dagger.Binds
 import dagger.Module
@@ -26,7 +26,7 @@ abstract class SyncModule {
     @Binds
     @Singleton
     abstract fun bindFlowSyncTransport(
-        client: FlowSyncClient
+        transport: HybridFlowSyncTransport
     ): FlowSyncTransport
 
     @Binds

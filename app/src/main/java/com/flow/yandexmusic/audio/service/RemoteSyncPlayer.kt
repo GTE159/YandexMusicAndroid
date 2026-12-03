@@ -52,19 +52,44 @@ class RemoteSyncPlayer(
     private var anchorPlaying: Boolean = false
     private var anchorRate: Float = 0f
     private var lastNonZeroVolume: Float = 0.5f
+    private var cachedArtworkTrackId: String? = null
+    private var cachedArtworkBytes: ByteArray? = null
 
-    fun updateFromSnapshot(snapshot: PlaybackStateSnapshot, compensatedPositionMs: Long) {
+    fun updateCurrentTrackArtwork(trackId: String, jpegBytes: ByteArray) {
+        val cleanId = trackId.substringBefore(':')
         val update = Runnable {
-            currentSnapshot = snapshot
+            cachedArtworkTrackId = cleanId
+            cachedArtworkBytes = jpegBytes
+            invalidateState()
+        }
+        if (Looper.myLooper() == mainHandler.looper) {
+            update.run()
+        } else {
+            mainHandler.post(update)
+        }
+    }
+
+    fun updateFromSnapshot(
+        snapshot: PlaybackStateSnapshot,
+        compensatedPositionMs: Long,
+        preserveVolume: Boolean = false
+    ) {
+        val update = Runnable {
+            val effectiveSnapshot = if (preserveVolume && currentSnapshot != null) {
+                snapshot.copy(volume = currentSnapshot!!.volume)
+            } else {
+                snapshot
+            }
+            currentSnapshot = effectiveSnapshot
             anchorPositionMs = compensatedPositionMs.coerceAtLeast(0L)
-            anchorPlaying = snapshot.isPlaying
-            anchorRate = if (snapshot.isPlaying) {
-                snapshot.playbackRate.toFloat().takeIf { it > 0f } ?: 1f
+            anchorPlaying = effectiveSnapshot.isPlaying
+            anchorRate = if (effectiveSnapshot.isPlaying) {
+                effectiveSnapshot.playbackRate.toFloat().takeIf { it > 0f } ?: 1f
             } else {
                 0f
             }
-            if (snapshot.volume > 0.01f) {
-                lastNonZeroVolume = snapshot.volume
+            if (effectiveSnapshot.volume > 0.01f) {
+                lastNonZeroVolume = effectiveSnapshot.volume
             }
             invalidateState()
         }
@@ -104,9 +129,12 @@ class RemoteSyncPlayer(
             Player.COMMAND_GET_TIMELINE,
             Player.COMMAND_GET_DEVICE_VOLUME
         )
+        @Suppress("DEPRECATION")
         if (snap?.isVolumeFixed != true) {
             commandsBuilder.add(Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS)
             commandsBuilder.add(Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS)
+            commandsBuilder.add(Player.COMMAND_SET_DEVICE_VOLUME)
+            commandsBuilder.add(Player.COMMAND_ADJUST_DEVICE_VOLUME)
         }
 
         val track = snap?.currentTrack
@@ -121,7 +149,11 @@ class RemoteSyncPlayer(
                 )
                 .setAlbumTitle("Mac · ${snap.audioOutputInfo.deviceName}")
                 .apply {
-                    if (!coverUrl.isNullOrBlank()) {
+                    val cleanTrackId = track.id.substringBefore(':')
+                    val localArt = if (cachedArtworkTrackId == cleanTrackId) cachedArtworkBytes else null
+                    if (localArt != null && localArt.isNotEmpty()) {
+                        setArtworkData(localArt, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    } else if (!coverUrl.isNullOrBlank()) {
                         setArtworkUri(Uri.parse(coverUrl))
                     }
                 }
@@ -161,11 +193,10 @@ class RemoteSyncPlayer(
         val volumeSteps = ((snap?.volume ?: 1f).coerceIn(0f, 1f) * VOLUME_STEPS.toFloat())
             .roundToInt()
             .coerceIn(0, VOLUME_STEPS)
-        val routingId = snap?.activeOwnerId?.takeIf { it.isNotBlank() } ?: "flow_mac_remote"
         val deviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
             .setMinVolume(0)
             .setMaxVolume(VOLUME_STEPS)
-            .setRoutingControllerId(routingId)
+            .setRoutingControllerId(ROUTING_CONTROLLER_ID)
             .build()
 
         val repeatMode = when (snap?.repeatMode) {
@@ -273,6 +304,7 @@ class RemoteSyncPlayer(
     }
 
     companion object {
+        private const val ROUTING_CONTROLLER_ID = "flow_mac_remote"
         private const val VOLUME_STEPS = 20
         private const val VOLUME_STEP_DELTA = 1f / VOLUME_STEPS.toFloat()
     }

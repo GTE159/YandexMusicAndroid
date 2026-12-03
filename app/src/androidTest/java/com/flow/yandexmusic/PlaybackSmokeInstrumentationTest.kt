@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.os.Build
 import android.os.Bundle
 import androidx.lifecycle.Lifecycle
+import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
@@ -200,12 +201,18 @@ class PlaybackSmokeInstrumentationTest {
             try {
                 var controllerMediaId: String? = null
                 var controllerPlaying = false
+                var canSkipNext = false
+                var canSkipPrev = false
                 instrumentation.runOnMainSync {
                     controllerMediaId = mediaController.currentMediaItem?.mediaId
                     controllerPlaying = mediaController.isPlaying || mediaController.playWhenReady
+                    canSkipNext = mediaController.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)
+                    canSkipPrev = mediaController.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS)
                 }
                 assertEquals(trackId1, controllerMediaId)
                 assertTrue(controllerPlaying)
+                assertTrue("MediaController should preserve COMMAND_SEEK_TO_NEXT", canSkipNext)
+                assertTrue("MediaController should preserve COMMAND_SEEK_TO_PREVIOUS", canSkipPrev)
 
                 // Exercise 10-band Biquad EQ DSP live while audio is playing
                 instrumentation.runOnMainSync {

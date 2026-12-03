@@ -29,6 +29,7 @@ data class FlowSyncEndpoint(
 
 sealed interface FlowSyncTransportEvent {
     data class StateChanged(val state: FlowSyncTransportState) : FlowSyncTransportEvent
+    data class ActiveChannelChanged(val peerId: String?, val channel: FlowSyncChannelKind) : FlowSyncTransportEvent
     data class PeerConnected(
         val peerId: String,
         val peerName: String,
@@ -41,6 +42,8 @@ sealed interface FlowSyncTransportEvent {
     data class RttUpdated(val peerId: String, val rttMs: Double) : FlowSyncTransportEvent
     data class PairingFailed(val reason: String, val closeCode: Int? = null) : FlowSyncTransportEvent
     data class AuthenticationRejected(val closeCode: Int, val reason: String) : FlowSyncTransportEvent
+    data class L2capAssetReceived(val peerId: String, val meta: L2capAssetMeta, val data: ByteArray) : FlowSyncTransportEvent
+    data class L2capAssetFailed(val peerId: String, val requestId: String, val reason: String) : FlowSyncTransportEvent
 }
 
 /**
