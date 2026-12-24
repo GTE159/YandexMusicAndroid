@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -199,6 +200,10 @@ class OfflineDownloadManager @Inject constructor(
 
     override suspend fun toggleLike(track: YMTrack) {
         likesRepository.toggleLike(track)
+    }
+
+    override fun resolveOfflineCover(cleanTrackId: String): File? {
+        return storageStore.resolveCoverFile(cleanTrackId)
     }
 
     override suspend fun resolveOfflineAudio(cleanTrackId: String): ResolvedOfflineAudio? {

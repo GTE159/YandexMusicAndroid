@@ -113,6 +113,14 @@ class FlowImagePipeline @Inject constructor(
             ) {
                 return result
             }
+            val cachedBleFile = peerCoverFileResolver?.invoke(url, null)
+            if (cachedBleFile != null && cachedBleFile.exists() && cachedBleFile.length() > 0L) {
+                return chain.withRequest(
+                    chain.request.newBuilder()
+                        .data(cachedBleFile)
+                        .build()
+                ).proceed()
+            }
             val fallback = peerCoverFallback ?: return result
             val localFile = runCatching { fallback(url) }.getOrNull() ?: return result
             if (!localFile.exists() || localFile.length() == 0L) return result

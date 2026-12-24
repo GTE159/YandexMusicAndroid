@@ -59,6 +59,7 @@ interface OrchestratorListener {
     fun onCrossfadeTransitionCompleted(incomingTrackId: String)
     fun onExternalPauseRequested()
     fun onExternalPlayRequested()
+    fun onActivePlayerStateChanged() {}
 }
 
 /**
@@ -224,15 +225,20 @@ class CrossfadeOrchestrator @Inject constructor(
         val primary = activePlayer()
         activeMediaItemId = mediaItem.mediaId
         primary.volume = userVolume
+        primary.playWhenReady = autoPlay
         primary.setMediaItem(mediaItem)
         if (seekPositionMs != null && seekPositionMs > 0L) {
             primary.seekTo(seekPositionMs)
         }
         primary.prepare()
-        if (autoPlay && requestAudioFocus()) {
+        if (autoPlay) {
+            requestAudioFocus()
             registerNoisyReceiver()
             primary.play()
+        } else {
+            primary.pause()
         }
+        listener?.onActivePlayerStateChanged()
     }
 
     fun prepareNextItem(mediaItem: MediaItem) {
@@ -274,16 +280,17 @@ class CrossfadeOrchestrator @Inject constructor(
         activeMediaItemId = expectedMediaId
 
         incoming.volume = userVolume
+        sessionPlayerSwapCallback?.invoke(incoming)
         if (autoPlay && requestAudioFocus()) {
             registerNoisyReceiver()
             incoming.play()
         }
-        sessionPlayerSwapCallback?.invoke(incoming)
 
         outgoing.pause()
         outgoing.stop()
         outgoing.clearMediaItems()
         outgoing.volume = userVolume
+        listener?.onActivePlayerStateChanged()
         return true
     }
 
@@ -365,9 +372,11 @@ class CrossfadeOrchestrator @Inject constructor(
         seekPositionMs: Long,
         autoPlay: Boolean,
         fadeInMs: Long = 150L
-    ) {
+    ): Boolean {
         ensureInitialized()
-        cancelCrossfade(stopOutgoing = true)
+        if (isCrossfading) {
+            cancelCrossfade(stopOutgoing = true)
+        }
 
         val standby = standbyPlayer()
         val canPromoteStandby = preloadedForTrackId == mediaItem.mediaId &&
@@ -382,8 +391,10 @@ class CrossfadeOrchestrator @Inject constructor(
             oldPrimary.clearMediaItems()
             activeIsA = !activeIsA
             target = standby
-            sessionPlayerSwapCallback?.invoke(target)
         } else {
+            standby.pause()
+            standby.stop()
+            standby.clearMediaItems()
             target = activePlayer()
             target.setMediaItem(mediaItem)
             target.prepare()
@@ -399,10 +410,27 @@ class CrossfadeOrchestrator @Inject constructor(
 
         if (autoPlay) {
             suppressNoisyForHandoff(3_000L)
-            requestAudioFocus()
+            var focusGranted = requestAudioFocus()
+            if (!focusGranted) {
+                delay(200L)
+                focusGranted = requestAudioFocus()
+            }
+            if (!focusGranted) {
+                target.volume = userVolume
+                target.pause()
+                if (canPromoteStandby) {
+                    sessionPlayerSwapCallback?.invoke(target)
+                }
+                listener?.onActivePlayerStateChanged()
+                return false
+            }
             registerNoisyReceiver()
             target.volume = if (fadeInMs > 0L) 0f else userVolume
+            if (canPromoteStandby) {
+                sessionPlayerSwapCallback?.invoke(target)
+            }
             target.play()
+            listener?.onActivePlayerStateChanged()
             if (fadeInMs > 0L) {
                 val steps = 5
                 val stepDelay = (fadeInMs / steps).coerceAtLeast(15L)
@@ -413,9 +441,16 @@ class CrossfadeOrchestrator @Inject constructor(
                 }
             }
             target.volume = userVolume
+            listener?.onActivePlayerStateChanged()
+            return true
         } else {
             target.volume = userVolume
             target.pause()
+            if (canPromoteStandby) {
+                sessionPlayerSwapCallback?.invoke(target)
+            }
+            listener?.onActivePlayerStateChanged()
+            return true
         }
     }
 
@@ -432,6 +467,7 @@ class CrossfadeOrchestrator @Inject constructor(
     fun abandonAudioFocusForRemoteMode() {
         abandonAudioFocus()
         unregisterNoisyReceiver()
+        listener?.onActivePlayerStateChanged()
     }
 
     fun startEqualPowerCrossfade(
@@ -462,8 +498,9 @@ class CrossfadeOrchestrator @Inject constructor(
         isCrossfading = true
 
         incoming.volume = 0f
-        incoming.play()
         sessionPlayerSwapCallback?.invoke(incoming)
+        incoming.play()
+        listener?.onActivePlayerStateChanged()
 
         val totalMs = (durationSeconds * 1000.0).toLong().coerceAtLeast(250L)
         crossfadeJob = scope.launch {
@@ -490,14 +527,26 @@ class CrossfadeOrchestrator @Inject constructor(
         return true
     }
 
-    fun play() {
+    fun play(): Boolean {
         ensureInitialized()
-        if (!requestAudioFocus()) return
+        if (!requestAudioFocus()) return false
         registerNoisyReceiver()
-        activePlayer().play()
-        if (isCrossfading) {
-            standbyPlayer().play()
+        val primary = activePlayer()
+        if (primary.playbackState == Player.STATE_ENDED) {
+            primary.seekTo(0L)
+        } else if (primary.playbackState == Player.STATE_IDLE && primary.mediaItemCount > 0) {
+            primary.prepare()
         }
+        primary.play()
+        if (isCrossfading) {
+            val standby = standbyPlayer()
+            if (standby.playbackState == Player.STATE_IDLE && standby.mediaItemCount > 0) {
+                standby.prepare()
+            }
+            standby.play()
+        }
+        listener?.onActivePlayerStateChanged()
+        return true
     }
 
     fun pause() {
@@ -505,6 +554,7 @@ class CrossfadeOrchestrator @Inject constructor(
         playerA?.pause()
         playerB?.pause()
         unregisterNoisyReceiver()
+        listener?.onActivePlayerStateChanged()
     }
 
     fun seekTo(positionMs: Long) {
@@ -512,6 +562,7 @@ class CrossfadeOrchestrator @Inject constructor(
             cancelCrossfade(stopOutgoing = true)
         }
         activePlayer().seekTo(positionMs.coerceAtLeast(0L))
+        listener?.onActivePlayerStateChanged()
     }
 
     fun cancelCrossfade(stopOutgoing: Boolean) {
@@ -542,6 +593,7 @@ class CrossfadeOrchestrator @Inject constructor(
         playerB?.clearMediaItems()
         abandonAudioFocus()
         unregisterNoisyReceiver()
+        listener?.onActivePlayerStateChanged()
     }
 
     fun release() {
@@ -656,20 +708,45 @@ class CrossfadeOrchestrator @Inject constructor(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val isPrimary = exo === currentActivePlayerOrNull()
                 if (!isPrimary) return
+                listener?.onActivePlayerStateChanged()
                 if (playbackState == Player.STATE_ENDED) {
                     listener?.onTrackEnded(isPrimaryPlayer = true)
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (exo === currentActivePlayerOrNull()) {
+                    listener?.onActivePlayerStateChanged()
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (exo === currentActivePlayerOrNull() || isCrossfading) {
                     listener?.onPlayingChanged(isPlaying)
+                    listener?.onActivePlayerStateChanged()
                 }
             }
 
             override fun onIsLoadingChanged(isLoading: Boolean) {
                 if (exo === currentActivePlayerOrNull()) {
                     listener?.onIsLoadingChanged(isLoading)
+                    listener?.onActivePlayerStateChanged()
+                }
+            }
+
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                if (exo === currentActivePlayerOrNull()) {
+                    listener?.onActivePlayerStateChanged()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (exo === currentActivePlayerOrNull()) {
+                    listener?.onActivePlayerStateChanged()
                 }
             }
 

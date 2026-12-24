@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.Button
@@ -65,6 +66,7 @@ fun ArtistScreen(
     artistId: String,
     catalogRepository: CatalogRepository,
     coordinator: TrackRowCoordinator,
+    onOpenAllTracks: (String, String) -> Unit = { _, _ -> },
     onBack: () -> Unit
 ) {
     val palette = FlowTheme.palette
@@ -223,10 +225,38 @@ fun ArtistScreen(
 
                 if (tracks.isNotEmpty()) {
                     item(key = "artist_tracks_title", contentType = "section") {
-                        FlowSectionTitle(
-                            title = "Популярные треки",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FlowSectionTitle(
+                                title = "Популярные треки"
+                            )
+                            val totalCount = details.counts?.tracks ?: 0
+                            val allTracksLabel = if (totalCount > 0) "Все треки ($totalCount)" else "Все треки"
+                            Row(
+                                modifier = Modifier
+                                    .clickable { onOpenAllTracks(artistId, details.artist.name) }
+                                    .padding(vertical = 4.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = allTracksLabel,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                     itemsIndexed(
                         items = tracks,

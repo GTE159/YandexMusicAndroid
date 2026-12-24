@@ -42,6 +42,7 @@ interface PlaybackLibraryDelegate {
     fun isLiked(trackId: String): Boolean
     suspend fun toggleLike(track: YMTrack)
     suspend fun resolveOfflineAudio(cleanTrackId: String): ResolvedOfflineAudio?
+    fun resolveOfflineCover(cleanTrackId: String): File? = null
     suspend fun fetchNextContinuationBatch(
         source: QueueContinuationSource,
         excludingIds: Set<String>

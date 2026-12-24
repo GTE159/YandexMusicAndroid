@@ -41,4 +41,6 @@ Thumbs.db
 # Logs & temporary / tooling files
 *.log
 repomix-ui.xml
+repomix-*.xml
+flow-android-*.txt
 .agent/

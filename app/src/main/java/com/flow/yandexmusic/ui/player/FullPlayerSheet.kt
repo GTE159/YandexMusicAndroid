@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -67,10 +68,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -525,7 +528,7 @@ fun FullPlayerSheet(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun CoverAndControlsTab(
     track: YMTrack,
@@ -553,6 +556,10 @@ private fun CoverAndControlsTab(
     val errorMsg by playbackController.errorMessage.collectAsStateWithLifecycle()
 
     var variantMenuOpen by remember { mutableStateOf(false) }
+    val clickableArtists = remember(track.artists) {
+        track.artists.filter { it.id.isNotBlank() && it.id != "0" }
+    }
+    var showArtistPicker by remember(track.cleanTrackId) { mutableStateOf(false) }
 
     val coverScale by animateFloatAsState(
         targetValue = if (isPlaying) 1.0f else 0.93f,
@@ -671,7 +678,6 @@ private fun CoverAndControlsTab(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                val artistId = track.artists.firstOrNull()?.id
                 Text(
                     text = track.artistsString,
                     fontSize = 16.sp,
@@ -679,8 +685,12 @@ private fun CoverAndControlsTab(
                     color = palette.fg80,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable(enabled = artistId != null) {
-                        artistId?.let(onNavigateArtist)
+                    modifier = Modifier.clickable(enabled = clickableArtists.isNotEmpty()) {
+                        if (clickableArtists.size == 1) {
+                            onNavigateArtist(clickableArtists.first().id)
+                        } else if (clickableArtists.size > 1) {
+                            showArtistPicker = true
+                        }
                     }
                 )
                 val albumTitle = track.primaryAlbumTitle
@@ -918,6 +928,64 @@ private fun CoverAndControlsTab(
                 onClick = onAddTrackToPlaylist,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+
+    if (showArtistPicker && clickableArtists.size > 1) {
+        ModalBottomSheet(
+            onDismissRequest = { showArtistPicker = false },
+            containerColor = palette.surfaceHigh
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+            ) {
+                Text(
+                    text = "Исполнители",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.fg,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                )
+                HorizontalDivider(color = palette.fg.copy(alpha = 0.08f))
+                clickableArtists.forEach { artist ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                showArtistPicker = false
+                                onNavigateArtist(artist.id)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CoverImage(
+                            coverUri = artist.coverUri,
+                            size = YMCoverSize.SMALL,
+                            shape = CircleShape,
+                            modifier = Modifier.size(42.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Text(
+                            text = artist.name,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.fg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = palette.fg40,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }

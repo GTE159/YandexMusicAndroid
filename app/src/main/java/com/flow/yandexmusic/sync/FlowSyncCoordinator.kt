@@ -7,7 +7,6 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import com.flow.yandexmusic.audio.output.AndroidAudioDeviceManager
 import com.flow.yandexmusic.audio.output.AudioDeviceKind
-import com.flow.yandexmusic.audio.service.RemoteSyncPlayer
 import com.flow.yandexmusic.audio.service.RemoteSyncPlayerDelegate
 import com.flow.yandexmusic.audio.state.FlowRepeatMode
 import com.flow.yandexmusic.audio.state.PlaybackController
@@ -370,8 +369,21 @@ class FlowSyncCoordinator internal constructor(
     private var heartbeatJob: Job? = null
     private var interpolationJob: Job? = null
     private var handoffTimeoutJob: Job? = null
-    private var sessionModeObserver: ((Boolean, RemoteSyncPlayer?) -> Unit)? = null
-    private var activeRemoteSyncPlayer: RemoteSyncPlayer? = null
+    private var unifiedSessionObserver: UnifiedSessionSyncObserver? = null
+
+    internal interface UnifiedSessionSyncObserver {
+        fun onSwitchToLocalMode()
+        fun onRemoteSnapshot(
+            snapshot: PlaybackStateSnapshot,
+            compensatedPositionMs: Long,
+            preserveVolume: Boolean,
+            switchToRemote: Boolean
+        )
+        fun onRemoteTrackArtwork(trackId: String, jpegBytes: ByteArray)
+        fun onRemoteInterpolatedPosition(positionMs: Long)
+        fun onRemoteMarkPaused()
+        fun onRemoteClearState()
+    }
 
     init {
         playbackController.remoteCommandDelegate = this
@@ -424,7 +436,7 @@ class FlowSyncCoordinator internal constructor(
         }
 
         flowImagePipeline?.peerCoverFileResolver = { rawCoverUri, offlineTrackId ->
-            mgr.findCachedCoverFileByUri(rawCoverUri, offlineTrackId)
+            resolvePeerCoverFileForChannel(_activeChannel.value, mgr, rawCoverUri, offlineTrackId)
         }
 
         flowImagePipeline?.peerCoverFallback = { coverUrl ->
@@ -437,12 +449,15 @@ class FlowSyncCoordinator internal constructor(
                 val matchedTrack = (trackUriNorm != null && trackUriNorm == normalized)
                 val trackId = if (matchedTrack) track!!.id else "cover"
                 val coverUri = if (matchedTrack) track!!.coverUri!! else normalized
-                val preferL2cap = _activeChannel.value == FlowSyncChannelKind.BLE &&
+                val channel = _activeChannel.value
+                val preferL2cap = channel == FlowSyncChannelKind.BLE &&
                     (transport as? HybridFlowSyncTransport)?.canUseL2cap == true
+                val maxDimensionPx = if (channel == FlowSyncChannelKind.LAN) 600 else 320
                 val bytes = mgr.fetchCoverFromPeer(
                     trackId = trackId,
                     coverUri = coverUri,
-                    preferL2cap = preferL2cap
+                    preferL2cap = preferL2cap,
+                    maxDimensionPx = maxDimensionPx
                 )
                 if (bytes != null) {
                     flowImagePipeline.notifyPeerCoverUpdated()
@@ -559,8 +574,12 @@ class FlowSyncCoordinator internal constructor(
 
         // Cover / CoverThumb
         val useL2cap = channel == FlowSyncChannelKind.BLE && request.preferL2cap && hybrid?.canUseL2cap == true
-        val isBleWithoutL2cap = channel == FlowSyncChannelKind.BLE && !useL2cap
-        val prepared = mgr.prepareCoverForRequest(request, isBleWithoutL2cap = isBleWithoutL2cap)
+        val transferChannel = when {
+            channel == FlowSyncChannelKind.LAN -> FlowSyncAssetManager.CoverTransferChannel.LAN
+            useL2cap -> FlowSyncAssetManager.CoverTransferChannel.BLE_L2CAP
+            else -> FlowSyncAssetManager.CoverTransferChannel.BLE_GATT
+        }
+        val prepared = mgr.prepareCoverForRequest(request, channel = transferChannel)
         if (prepared == null) {
             runCatching {
                 sendEnvelope(
@@ -606,7 +625,7 @@ class FlowSyncCoordinator internal constructor(
                 return
             }
             // Fallback to 192px <= 14 KB GATT if L2CAP failed to open
-            val gattPrepared = mgr.prepareCoverForRequest(request, isBleWithoutL2cap = true)
+            val gattPrepared = mgr.prepareCoverForRequest(request, channel = FlowSyncAssetManager.CoverTransferChannel.BLE_GATT)
             if (gattPrepared != null) {
                 runCatching {
                     sendEnvelope(
@@ -683,7 +702,7 @@ class FlowSyncCoordinator internal constructor(
                 if (lastRemoteSnapshot?.currentTrack?.id?.let { OfflineTrackID.clean(it) } ==
                     OfflineTrackID.clean(trackId)
                 ) {
-                    activeRemoteSyncPlayer?.updateCurrentTrackArtwork(trackId, bytes)
+                    unifiedSessionObserver?.onRemoteTrackArtwork(trackId, bytes)
                 }
             }
         }
@@ -741,23 +760,25 @@ class FlowSyncCoordinator internal constructor(
         }
     }
 
-    fun attachPlaybackServiceObserver(
-        remotePlayer: RemoteSyncPlayer?,
-        onModeChanged: (Boolean, RemoteSyncPlayer?) -> Unit
-    ) {
-        activeRemoteSyncPlayer = remotePlayer
-        sessionModeObserver = onModeChanged
-        onModeChanged(isRemoteControlled, remotePlayer)
-        lastRemoteSnapshot?.let { snap ->
-            if (isRemoteControlled) {
-                remotePlayer?.updateFromSnapshot(snap, currentInterpolatedPositionMs())
+    internal fun attachUnifiedSessionObserver(observer: UnifiedSessionSyncObserver) {
+        unifiedSessionObserver = observer
+        if (isRemoteControlled) {
+            val snap = lastRemoteSnapshot
+            if (snap != null) {
+                observer.onRemoteSnapshot(
+                    snapshot = snap,
+                    compensatedPositionMs = currentInterpolatedPositionMs(),
+                    preserveVolume = false,
+                    switchToRemote = true
+                )
             }
+        } else {
+            observer.onSwitchToLocalMode()
         }
     }
 
     fun detachPlaybackServiceObserver() {
-        sessionModeObserver = null
-        activeRemoteSyncPlayer = null
+        unifiedSessionObserver = null
     }
 
     fun onAppForegrounded() {
@@ -791,12 +812,12 @@ class FlowSyncCoordinator internal constructor(
             }
         }
         if (isRemoteControlled) {
-            sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
             lastRemoteSnapshot?.let { snap ->
-                activeRemoteSyncPlayer?.updateFromSnapshot(
+                unifiedSessionObserver?.onRemoteSnapshot(
                     snapshot = snap,
                     compensatedPositionMs = currentInterpolatedPositionMs(),
-                    preserveVolume = elapsedRealtimeMsProvider() < volumeLockUntilElapsedMs
+                    preserveVolume = elapsedRealtimeMsProvider() < volumeLockUntilElapsedMs,
+                    switchToRemote = true
                 )
             }
         }
@@ -1109,6 +1130,22 @@ class FlowSyncCoordinator internal constructor(
         if (_handoffState.value.isInProgress) return
         (transport as? HybridFlowSyncTransport)?.closeL2capForHandoff()
         val peer = _connectedPeer.value ?: run {
+            val fallbackSnap = lastRemoteSnapshot
+            if (isRemoteControlled && fallbackSnap != null) {
+                val fallbackPosMs = currentInterpolatedPositionMs()
+                val mode = latestSettings.flowSyncHeadphoneMode
+                scope.launch {
+                    completeLocalTakeover(
+                        snapshot = fallbackSnap,
+                        exactPositionMs = fallbackPosMs,
+                        shouldPlay = true,
+                        transferHeadphones = false,
+                        headphoneMode = mode,
+                        headphoneMac = null
+                    )
+                }
+                return
+            }
             _lastErrorMessage.value = "Mac не подключён"
             return
         }
@@ -1351,7 +1388,7 @@ class FlowSyncCoordinator internal constructor(
             currentTimeSec = safePos / 1000.0,
             durationSec = remoteAnchorDurationMs / 1000.0
         )
-        activeRemoteSyncPlayer?.updateInterpolatedPosition(safePos)
+        unifiedSessionObserver?.onRemoteInterpolatedPosition(safePos)
 
         val seekThrottle = if (_activeChannel.value == FlowSyncChannelKind.BLE) {
             maxOf(config.seekThrottleMs, 250L)
@@ -1444,7 +1481,11 @@ class FlowSyncCoordinator internal constructor(
             }
 
             is FlowSyncTransportEvent.ActiveChannelChanged -> {
+                val prevChannel = _activeChannel.value
                 _activeChannel.value = event.channel
+                if (prevChannel == FlowSyncChannelKind.BLE && event.channel == FlowSyncChannelKind.LAN) {
+                    flowImagePipeline?.notifyPeerCoverUpdated()
+                }
             }
 
             is FlowSyncTransportEvent.PeerPaired -> Unit
@@ -1474,13 +1515,16 @@ class FlowSyncCoordinator internal constructor(
 
             is FlowSyncTransportEvent.PeerDisconnected -> {
                 if (event.closeCode == 1000 || config.shortDisconnectGraceMs <= 0L) {
-                    handleDisconnectedCleanup(restoreLocalIfRemote = false)
+                    handleDisconnectedCleanup(restoreLocalIfRemote = true)
                 } else {
+                    if (isRemoteControlled) {
+                        unifiedSessionObserver?.onRemoteMarkPaused()
+                    }
                     disconnectGraceJob?.cancel()
                     disconnectGraceJob = scope.launch {
                         delay(config.shortDisconnectGraceMs)
                         disconnectGraceJob = null
-                        handleDisconnectedCleanup(restoreLocalIfRemote = false)
+                        handleDisconnectedCleanup(restoreLocalIfRemote = true)
                     }
                 }
             }
@@ -1509,7 +1553,7 @@ class FlowSyncCoordinator internal constructor(
                     if (lastRemoteSnapshot?.currentTrack?.id?.let { OfflineTrackID.clean(it) } ==
                         OfflineTrackID.clean(event.meta.trackId)
                     ) {
-                        activeRemoteSyncPlayer?.updateCurrentTrackArtwork(event.meta.trackId, event.data)
+                        unifiedSessionObserver?.onRemoteTrackArtwork(event.meta.trackId, event.data)
                     }
                 }
             }
@@ -1536,7 +1580,7 @@ class FlowSyncCoordinator internal constructor(
             _activeOwnerId.value = localDeviceId
             playbackController.setRemoteControlled(false)
             stopInterpolationLoop()
-            sessionModeObserver?.invoke(false, activeRemoteSyncPlayer)
+            unifiedSessionObserver?.onSwitchToLocalMode()
             broadcastStateIfOwner(includeQueueWindow = true)
         } else {
             enterRemoteControllerMode(peerId = peerId, peerName = peerName, snapshot = remoteSnapshot)
@@ -1623,7 +1667,7 @@ class FlowSyncCoordinator internal constructor(
                     ) {
                         val bytes = runCatching { Base64.getDecoder().decode(resp.dataBase64) }.getOrNull()
                         if (bytes != null && bytes.isNotEmpty()) {
-                            activeRemoteSyncPlayer?.updateCurrentTrackArtwork(resp.trackId, bytes)
+                            unifiedSessionObserver?.onRemoteTrackArtwork(resp.trackId, bytes)
                         }
                     }
                 }
@@ -1641,7 +1685,6 @@ class FlowSyncCoordinator internal constructor(
         _activeOwnerId.value = snapshot.activeOwnerId.ifBlank { peerId }
         waveSessionController.cancelPendingWaveWork()
         playbackController.setRemoteControlled(true, ownerName = peerName)
-        sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
         applyRemoteSnapshotWithClockCompensation(snapshot, peerName)
     }
 
@@ -1699,14 +1742,18 @@ class FlowSyncCoordinator internal constructor(
         val nextTrackId = nextTrack?.id?.let { OfflineTrackID.clean(it) }
         if (prevTrackId != nextTrackId) {
             assetManager?.cancelStaleCoverRequests(nextTrackId)
-            if (nextTrack != null && _connectedPeer.value?.capabilities?.supportsAssetTransfer == true) {
+            if (nextTrack != null &&
+                _activeChannel.value == FlowSyncChannelKind.BLE &&
+                _connectedPeer.value?.capabilities?.supportsAssetTransfer == true
+            ) {
                 prefetchRemoteCoverIfNeeded(nextTrack.id, nextTrack.coverUri)
             }
         }
-        activeRemoteSyncPlayer?.updateFromSnapshot(
+        unifiedSessionObserver?.onRemoteSnapshot(
             snapshot = effectiveSnapshot,
             compensatedPositionMs = effectiveMs,
-            preserveVolume = isVolumeLocked
+            preserveVolume = isVolumeLocked,
+            switchToRemote = true
         )
 
         effectiveSnapshot.currentTrack?.let { remoteTrackDto ->
@@ -2021,7 +2068,6 @@ class FlowSyncCoordinator internal constructor(
             revisionGuard.reset(0L)
             waveSessionController.cancelPendingWaveWork()
             playbackController.setRemoteControlled(true, ownerName = peerName)
-            sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
 
             val remoteSnap = prePauseSnap.copy(
                 activeOwnerId = outgoing.targetPeerId,
@@ -2116,7 +2162,6 @@ class FlowSyncCoordinator internal constructor(
             }
             waveSessionController.cancelPendingWaveWork()
             playbackController.setRemoteControlled(true, ownerName = peerName)
-            sessionModeObserver?.invoke(true, activeRemoteSyncPlayer)
 
             commit.snapshot?.let { snap ->
                 applyRemoteSnapshotWithClockCompensation(snap, peerName)
@@ -2188,7 +2233,8 @@ class FlowSyncCoordinator internal constructor(
                 shouldPlay = shouldPlay,
                 fadeInMs = 150L
             )
-            sessionModeObserver?.invoke(false, activeRemoteSyncPlayer)
+            unifiedSessionObserver?.onRemoteClearState()
+            unifiedSessionObserver?.onSwitchToLocalMode()
             _handoffState.value = FlowSyncHandoffState.Idle
             broadcastStateIfOwner(includeQueueWindow = true)
         } finally {
@@ -2217,7 +2263,7 @@ class FlowSyncCoordinator internal constructor(
                 exactPositionMs = posMs,
                 shouldPlay = fallbackSnap.isPlaying
             )
-            sessionModeObserver?.invoke(false, activeRemoteSyncPlayer)
+            unifiedSessionObserver?.onSwitchToLocalMode()
         }
 
         releaseHandoffWakeLock()
@@ -2451,9 +2497,15 @@ class FlowSyncCoordinator internal constructor(
             )
         }
         if (restoreLocalIfRemote && isRemoteControlled) {
+            val preservedSnap = lastRemoteSnapshot
+            val preservedPosMs = currentInterpolatedPositionMs()
+            unifiedSessionObserver?.onRemoteClearState()
             _activeOwnerId.value = localDeviceId
             playbackController.setRemoteControlled(false)
-            sessionModeObserver?.invoke(false, activeRemoteSyncPlayer)
+            if (preservedSnap?.currentTrack != null) {
+                playbackController.restoreQueuePausedFromSnapshot(preservedSnap, preservedPosMs)
+            }
+            unifiedSessionObserver?.onSwitchToLocalMode()
         }
     }
 
@@ -2800,6 +2852,18 @@ class FlowSyncCoordinator internal constructor(
     }
 
     companion object {
+        internal fun resolvePeerCoverFileForChannel(
+            channel: FlowSyncChannelKind,
+            assetManager: FlowSyncAssetManager,
+            rawCoverUri: String?,
+            offlineTrackId: String?
+        ): java.io.File? {
+            if (channel != FlowSyncChannelKind.BLE) return null
+            return assetManager.findCachedCoverFileByUri(rawCoverUri, offlineTrackId)
+        }
+
+        internal fun shouldRestoreLocalOnPeerDisconnect(): Boolean = true
+
         /**
          * Resolves ownership conflict on reconnect according to FlowSync v1 Last Active Play Wins.
          */

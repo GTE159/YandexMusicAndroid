@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -21,6 +22,7 @@ import com.flow.yandexmusic.audio.dsp.EqualizerPresets
 import com.flow.yandexmusic.audio.output.AndroidAudioDeviceManager
 import com.flow.yandexmusic.audio.service.CrossfadeOrchestrator
 import com.flow.yandexmusic.audio.service.FlowPlaybackService
+import com.flow.yandexmusic.audio.service.LocalPlaybackMirror
 import com.flow.yandexmusic.audio.service.OrchestratorListener
 import com.flow.yandexmusic.data.auth.AuthService
 import com.flow.yandexmusic.data.auth.SessionLifecycleListener
@@ -190,6 +192,8 @@ class PlaybackController @Inject constructor(
     private var preparedHandoffMedia: ResolvedTrackMedia? = null
 
     private var sessionLikeStateObserver: ((Boolean) -> Unit)? = null
+    private var localSessionStateObserver: ((LocalPlaybackMirror, Boolean) -> Unit)? = null
+    private var sessionArtworkPreloader: ((Uri?) -> Unit)? = null
 
     private var latestSettings: FlowUserSettings = FlowUserSettings()
     private var unshuffledQueue: List<YMTrack> = emptyList()
@@ -278,9 +282,10 @@ class PlaybackController @Inject constructor(
             }
 
             override fun onPlayingChanged(isPlaying: Boolean) {
+                if (isRemoteControlled) return
                 val active = orchestrator.activePlayer()
                 val bufferingIntent = active.playWhenReady &&
-                    active.playbackState == androidx.media3.common.Player.STATE_BUFFERING
+                    active.playbackState == Player.STATE_BUFFERING
                 _isPlaying.value = isPlaying || orchestrator.isCrossfading || bufferingIntent
                 if (_isPlaying.value) {
                     ensureProgressPolling()
@@ -288,12 +293,38 @@ class PlaybackController @Inject constructor(
                 if (isPlaying) {
                     releaseTransitionWakeLock()
                 }
+                notifyLocalSessionStateChanged()
             }
 
             override fun onIsLoadingChanged(isLoading: Boolean) {
+                if (isRemoteControlled) return
                 if (!isLoading) {
                     _isLoading.value = false
                 }
+                notifyLocalSessionStateChanged()
+            }
+
+            override fun onActivePlayerStateChanged() {
+                if (isRemoteControlled) return
+                val active = orchestrator.activePlayer()
+                val bufferingIntent = active.playWhenReady &&
+                    active.playbackState == Player.STATE_BUFFERING
+                _isPlaying.value = active.isPlaying || orchestrator.isCrossfading || bufferingIntent
+                if (active.playbackState == Player.STATE_READY ||
+                    active.playbackState == Player.STATE_ENDED ||
+                    active.playbackState == Player.STATE_IDLE
+                ) {
+                    if (currentLoadJob?.isActive != true) {
+                        _isLoading.value = false
+                    }
+                    if (active.isPlaying) {
+                        releaseTransitionWakeLock()
+                    }
+                }
+                if (_isPlaying.value) {
+                    ensureProgressPolling()
+                }
+                notifyLocalSessionStateChanged()
             }
 
             override fun onCrossfadeTransitionCompleted(incomingTrackId: String) {
@@ -310,8 +341,46 @@ class PlaybackController @Inject constructor(
         })
     }
 
+    fun clearPendingWaveAdvance() {
+        pendingWaveAdvance = false
+    }
+
     fun setSessionLikeStateObserver(observer: ((Boolean) -> Unit)?) {
         sessionLikeStateObserver = observer
+    }
+
+    internal fun setLocalSessionStateObserver(observer: ((LocalPlaybackMirror, Boolean) -> Unit)?) {
+        localSessionStateObserver = observer
+    }
+
+    fun setSessionArtworkPreloader(preloader: ((Uri?) -> Unit)?) {
+        sessionArtworkPreloader = preloader
+    }
+
+    internal fun buildLocalSessionMirror(): LocalPlaybackMirror {
+        val active = orchestrator.activePlayer()
+        val track = _currentTrack.value
+        val activeMediaId = active.currentMediaItem?.mediaId
+        val resolving = track != null &&
+            currentLoadJob?.isActive == true &&
+            activeMediaId != track.cleanTrackId
+        return LocalPlaybackMirror(
+            track = track,
+            artworkUri = track?.let { resolveTrackArtworkUri(it)?.toString() },
+            isResolvingTrack = resolving,
+            exoPlaybackState = active.playbackState,
+            exoPlayWhenReady = active.playWhenReady,
+            intentPlaying = _isPlaying.value,
+            positionMs = orchestrator.currentPositionMs().coerceAtLeast(0L),
+            durationMs = localDurationMs(),
+            repeatMode = _repeatMode.value,
+            isShuffleEnabled = _isShuffleEnabled.value
+        )
+    }
+
+    private fun notifyLocalSessionStateChanged(switchToLocal: Boolean = false) {
+        if (!switchToLocal && isRemoteControlled) return
+        localSessionStateObserver?.invoke(buildLocalSessionMirror(), switchToLocal)
     }
 
     fun notifyLikeStateChanged(trackId: String) {
@@ -653,7 +722,9 @@ class PlaybackController @Inject constructor(
         lastObservedTimeSec = 0.0
         hasReportedStartForCurrentTrack = false
         progressTracker.reset()
+        sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(nextTrack))
         sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+        notifyLocalSessionStateChanged()
 
         loadAndStartTrack(nextTrack, seekPositionMs = null, forceRefresh = false, autoPlay = true)
 
@@ -678,14 +749,25 @@ class PlaybackController @Inject constructor(
             remoteCommandDelegate?.onRemoteCommand(CommandPayload.play())
             return
         }
-        if (_currentTrack.value == null) return
+        val track = _currentTrack.value ?: return
         if (!checkSubscriptionEligibility()) return
+        val active = orchestrator.activePlayer()
+        if (active.mediaItemCount == 0 || active.playerError != null) {
+            val resumeMs = (lastObservedTimeSec * 1000.0).toLong().coerceAtLeast(0L)
+            loadAndStartTrack(track, seekPositionMs = resumeMs, forceRefresh = false, autoPlay = true)
+            return
+        }
         lastPlayActionAtMs = System.currentTimeMillis()
         ensureServiceStarted()
-        orchestrator.play()
-        _isPlaying.value = true
-        ensureProgressPolling()
-        remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+        val started = orchestrator.play()
+        if (started) {
+            _isPlaying.value = true
+            ensureProgressPolling()
+            remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
+        } else {
+            _isPlaying.value = orchestrator.isPlaying()
+        }
+        notifyLocalSessionStateChanged()
     }
 
     fun pause() {
@@ -696,6 +778,7 @@ class PlaybackController @Inject constructor(
         orchestrator.pause()
         _isPlaying.value = false
         releaseTransitionWakeLock()
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -712,6 +795,7 @@ class PlaybackController @Inject constructor(
         }
         orchestrator.seekTo((targetSec * 1000.0).toLong())
         lastObservedTimeSec = targetSec
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -788,6 +872,7 @@ class PlaybackController @Inject constructor(
         }
         queueVersion++
         invalidatePreload()
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
     }
 
@@ -800,6 +885,7 @@ class PlaybackController @Inject constructor(
             return
         }
         _repeatMode.value = nextMode
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -811,6 +897,7 @@ class PlaybackController @Inject constructor(
             return
         }
         _repeatMode.value = mode
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -940,6 +1027,11 @@ class PlaybackController @Inject constructor(
         _remoteOwnerName.value = null
         _remoteOutputInfo.value = null
         remoteQueueWindowStart = 0
+        pendingWaveAdvance = false
+        pendingContinuationAdvance = false
+        continuationSource = QueueContinuationSource.None
+        manuallyPinnedWaveCleanIds.clear()
+        _errorMessage.value = null
         preparedHandoffTrackId = null
         preparedHandoffMedia = null
         unshuffledQueue = emptyList()
@@ -952,6 +1044,7 @@ class PlaybackController @Inject constructor(
         invalidatePreload()
         releaseTransitionWakeLock()
         progressTracker.reset()
+        notifyLocalSessionStateChanged()
     }
 
     // MARK: - FlowSync Integration (Remote Mode & Handoff)
@@ -1050,6 +1143,9 @@ class PlaybackController @Inject constructor(
         if (!preserveSeekPosition) {
             progressTracker.update(interpolatedPositionSec, durSec)
         }
+        if (remoteTrack != null) {
+            sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(remoteTrack))
+        }
         sessionLikeStateObserver?.invoke(snapshot.currentTrack?.isLiked ?: false)
         if (snapshot.isPlaying && !hasStartedService) {
             ensureServiceStarted(allowForegroundStart = true)
@@ -1095,6 +1191,11 @@ class PlaybackController @Inject constructor(
         _remoteOwnerName.value = null
         _remoteOutputInfo.value = null
         remoteQueueWindowStart = 0
+        pendingWaveAdvance = false
+        pendingContinuationAdvance = false
+        continuationSource = QueueContinuationSource.None
+        manuallyPinnedWaveCleanIds.clear()
+        _errorMessage.value = null
 
         val restoredQueue = snapshot.queueWindow
             ?.takeIf { it.isNotEmpty() }
@@ -1135,6 +1236,9 @@ class PlaybackController @Inject constructor(
 
         val durSec = (snapshot.durationMs.takeIf { it > 0L } ?: (track?.durationMs?.toLong() ?: 0L)) / 1000.0
         progressTracker.update(lastObservedTimeSec, durSec)
+        if (track != null) {
+            sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(track))
+        }
         sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
 
         if (track == null) {
@@ -1170,15 +1274,16 @@ class PlaybackController @Inject constructor(
         if (shouldPlay) {
             ensureServiceStarted()
         }
-        orchestrator.loadAndFadeInForHandoff(
+        val started = orchestrator.loadAndFadeInForHandoff(
             mediaItem = resolved.mediaItem,
             seekPositionMs = exactPositionMs.coerceAtLeast(0L),
             autoPlay = shouldPlay,
             fadeInMs = fadeInMs
         )
-        _isPlaying.value = shouldPlay
+        _isPlaying.value = shouldPlay && started
         _isLoading.value = false
-        if (shouldPlay) {
+        notifyLocalSessionStateChanged(switchToLocal = true)
+        if (shouldPlay && started) {
             ensureProgressPolling()
         }
         if (_isWaveMode.value && (_queue.value.size - 1 - targetIndex) <= 2) {
@@ -1186,6 +1291,72 @@ class PlaybackController @Inject constructor(
         } else {
             maybePrefetchContinuation()
         }
+    }
+
+    fun restoreQueuePausedFromSnapshot(
+        snapshot: PlaybackStateSnapshot,
+        exactPositionMs: Long
+    ) {
+        currentLoadJob?.cancel()
+        prefetchJob?.cancel()
+        progressPollingJob?.cancel()
+        currentLoadJob = null
+        prefetchJob = null
+        progressPollingJob = null
+
+        _isRemoteControlled.value = false
+        _remoteOwnerName.value = null
+        _remoteOutputInfo.value = null
+        remoteQueueWindowStart = 0
+        pendingWaveAdvance = false
+        pendingContinuationAdvance = false
+        continuationSource = QueueContinuationSource.None
+        manuallyPinnedWaveCleanIds.clear()
+        _errorMessage.value = null
+
+        val restoredQueue = snapshot.queueWindow
+            ?.takeIf { it.isNotEmpty() }
+            ?.map { it.toYMTrack() }
+            ?: listOfNotNull(snapshot.currentTrack?.toYMTrack())
+
+        val targetIndex = if (snapshot.queueWindow != null && restoredQueue.isNotEmpty()) {
+            (snapshot.currentQueueIndex - snapshot.queueWindowStart).coerceIn(0, restoredQueue.lastIndex)
+        } else {
+            0
+        }
+
+        val track = snapshot.currentTrack?.toYMTrack() ?: restoredQueue.getOrNull(targetIndex)
+        _queue.value = restoredQueue
+        _currentIndex.value = targetIndex
+        _currentTrack.value = track
+        _repeatMode.value = snapshot.repeatMode.toFlowRepeatMode()
+        _isShuffleEnabled.value = snapshot.isShuffled
+
+        val rotor = snapshot.rotorState
+        if (rotor != null) {
+            _isWaveMode.value = rotor.isWaveActive
+            _activeWaveContext.value = rotor.context.toWaveContext()
+            _activeWaveVibe.value = YMWaveVibePreset.fromRawValue(rotor.vibe)
+        } else {
+            _isWaveMode.value = false
+        }
+
+        queueVersion++
+        suppressNextSkipTelemetry = true
+        hasReportedStartForCurrentTrack = true
+        retryCount = 0
+        accumulatedPlayedSec = 0.0
+        lastObservedTimeSec = exactPositionMs.coerceAtLeast(0L) / 1000.0
+        val durSec = (snapshot.durationMs.takeIf { it > 0L } ?: (track?.durationMs?.toLong() ?: 0L)) / 1000.0
+        progressTracker.update(lastObservedTimeSec, durSec)
+        _isPlaying.value = false
+        _isLoading.value = false
+        orchestrator.stopAndClear()
+        if (track != null) {
+            sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(track))
+        }
+        sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+        notifyLocalSessionStateChanged(switchToLocal = true)
     }
 
     suspend fun fadeOutAndPauseForHandoff(durationMs: Long = 150L) {
@@ -1307,7 +1478,12 @@ class PlaybackController @Inject constructor(
     ) {
         currentLoadJob?.cancel()
         _isLoading.value = true
+        if (autoPlay) {
+            _isPlaying.value = true
+        }
         _errorMessage.value = null
+        sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(track))
+        notifyLocalSessionStateChanged()
 
         val canUsePreloaded = seekPositionMs == null &&
             !forceRefresh &&
@@ -1335,6 +1511,8 @@ class PlaybackController @Inject constructor(
                 audioDeviceManager.updateTrackSampleRate(44_100)
                 clearPreloadMetadataOnly()
                 _isLoading.value = false
+                _isPlaying.value = autoPlay
+                notifyLocalSessionStateChanged()
                 if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
                     hasReportedStartForCurrentTrack = true
                     waveDelegate?.onTrackStarted(track)
@@ -1428,6 +1606,8 @@ class PlaybackController @Inject constructor(
                 }
                 orchestrator.loadAndPlay(resolved.mediaItem, seekPositionMs, autoPlay)
                 _isLoading.value = false
+                _isPlaying.value = autoPlay
+                notifyLocalSessionStateChanged()
                 if (!hasReportedStartForCurrentTrack && !isRemoteControlled) {
                     hasReportedStartForCurrentTrack = true
                     waveDelegate?.onTrackStarted(track)
@@ -1448,6 +1628,7 @@ class PlaybackController @Inject constructor(
                     is YMAPIException.Unauthorized -> "Сессия истекла. Войдите снова."
                     else -> "Не удалось воспроизвести трек: ${t.message ?: t::class.java.simpleName}"
                 }
+                notifyLocalSessionStateChanged()
                 remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
             }
         }
@@ -1505,13 +1686,26 @@ class PlaybackController @Inject constructor(
         )
     }
 
+    private fun resolveTrackArtworkUri(track: YMTrack): Uri? {
+        val offlineCover = libraryDelegate?.resolveOfflineCover(track.cleanTrackId)
+            ?.takeIf { it.exists() && it.length() > 0L }
+        if (offlineCover != null) {
+            return Uri.fromFile(offlineCover)
+        }
+        return track.coverUrl(YMCoverSize.ARTWORK)?.let { Uri.parse(it) }
+    }
+
     private fun buildMediaItem(track: YMTrack, uri: Uri): MediaItem {
-        val artworkUri = track.coverUrl(YMCoverSize.ARTWORK)?.let { Uri.parse(it) }
+        val artworkUri = resolveTrackArtworkUri(track)
+        val durationMs = (track.durationMs ?: 0).toLong()
         val meta = MediaMetadata.Builder()
             .setTitle(track.displayTitle)
             .setArtist(track.artistsString)
             .setAlbumTitle(track.primaryAlbumTitle)
-            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
+            .apply {
+                if (artworkUri != null) setArtworkUri(artworkUri)
+                if (durationMs > 0L) setDurationMs(durationMs)
+            }
             .build()
         return MediaItem.Builder()
             .setMediaId(track.cleanTrackId)
@@ -1600,6 +1794,7 @@ class PlaybackController @Inject constructor(
         _isPlaying.value = false
         releaseTransitionWakeLock()
         _errorMessage.value = "Ошибка потока: ${exception.message ?: exception.errorCodeName}"
+        notifyLocalSessionStateChanged()
         remoteCommandDelegate?.onLocalPlaybackStateChanged(false)
     }
 
@@ -1664,6 +1859,7 @@ class PlaybackController @Inject constructor(
             prefetchJob = scope.launch {
                 runCatching {
                     val resolved = resolveTrackMediaItem(nextTrack, specificVariant = null, forceRefresh = false)
+                    sessionArtworkPreloader?.invoke(resolveTrackArtworkUri(nextTrack))
                     nextPreloadedItem = resolved.mediaItem
                     nextPreloadedCleanId = nextTrack.cleanTrackId
                     nextPreloadedInfo = resolved.downloadInfo
@@ -1718,6 +1914,7 @@ class PlaybackController @Inject constructor(
         accumulatedPlayedSec = 0.0
         lastObservedTimeSec = 0.0
         sessionLikeStateObserver?.invoke(isCurrentTrackLiked())
+        notifyLocalSessionStateChanged()
         waveDelegate?.onTrackStarted(incomingTrack)
         remoteCommandDelegate?.onLocalPlaybackStateChanged(true)
 

@@ -62,7 +62,7 @@ app/src/main/java/com/flow/yandexmusic/
 
 ## Установка
 
-Скачайте подписанный `flow-v2.0.apk` со страницы [Releases](https://github.com/GTE159/YandexMusicAndroid/releases) и установите на Android-устройство (Android 8.0+ / API 26+).
+Скачайте подписанный `flow-v2.1.apk` со страницы [Releases](https://github.com/GTE159/YandexMusicAndroid/releases) и установите на Android-устройство (Android 8.0+ / API 26+).
 
 ---
 

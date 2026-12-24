@@ -14,9 +14,12 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.util.Base64
+import java.util.UUID
 
 class FlowSyncCoordinatorAndClientTest {
 
@@ -362,5 +365,48 @@ class FlowSyncCoordinatorAndClientTest {
         } finally {
             runCatching { server.shutdown() }
         }
+    }
+
+    @Test
+    fun `resolvePeerCoverFileForChannel returns null on LAN and NONE and returns file only on BLE`() = runBlocking {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "flowsync_coord_cover_test_${UUID.randomUUID()}")
+        try {
+            val mgr = FlowSyncAssetManager(
+                cacheDir = tmpDir,
+                offlineStorageStore = null,
+                flowImagePipeline = null,
+                networkClient = null,
+                okHttpClient = null
+            )
+            val coverUri = "avatars.yandex.net/get-music-content/7/7/%%"
+            mgr.requestSender = { req ->
+                mgr.handleIncomingAssetResponse(
+                    AssetResponsePayload(
+                        requestId = req.requestId,
+                        kind = req.kind,
+                        trackId = req.trackId,
+                        coverUri = req.coverUri,
+                        found = true,
+                        mimeType = "image/jpeg",
+                        dataBase64 = Base64.getEncoder().encodeToString(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+                    )
+                )
+                true
+            }
+            assertNotNull(mgr.fetchCoverFromPeer("777", coverUri, preferL2cap = false))
+
+            assertNull(FlowSyncCoordinator.resolvePeerCoverFileForChannel(FlowSyncChannelKind.LAN, mgr, coverUri, "777"))
+            assertNull(FlowSyncCoordinator.resolvePeerCoverFileForChannel(FlowSyncChannelKind.NONE, mgr, coverUri, "777"))
+            val bleFile = FlowSyncCoordinator.resolvePeerCoverFileForChannel(FlowSyncChannelKind.BLE, mgr, coverUri, "777")
+            assertNotNull(bleFile)
+            assertTrue(bleFile!!.exists())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `shouldRestoreLocalOnPeerDisconnect returns true after disconnect grace`() {
+        assertTrue(FlowSyncCoordinator.shouldRestoreLocalOnPeerDisconnect())
     }
 }

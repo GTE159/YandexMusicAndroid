@@ -181,6 +181,7 @@ class WaveSessionController @Inject constructor(
             } finally {
                 if (waveGeneration == gen) {
                     _isFetchingTracks.value = false
+                    playbackController.clearPendingWaveAdvance()
                 }
             }
         }
@@ -425,6 +426,7 @@ class WaveSessionController @Inject constructor(
                 }
                 if (waveGeneration == gen) {
                     _isFetchingTracks.value = false
+                    playbackController.clearPendingWaveAdvance()
                 }
             }
         }

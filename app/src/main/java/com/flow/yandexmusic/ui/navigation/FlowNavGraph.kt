@@ -83,6 +83,7 @@ import com.flow.yandexmusic.sync.AndroidBluetoothHandoffManager
 import com.flow.yandexmusic.sync.FlowSyncCoordinator
 import com.flow.yandexmusic.ui.catalog.AlbumScreen
 import com.flow.yandexmusic.ui.catalog.ArtistScreen
+import com.flow.yandexmusic.ui.catalog.ArtistTracksScreen
 import com.flow.yandexmusic.ui.catalog.ChartScreen
 import com.flow.yandexmusic.ui.catalog.SearchScreen
 import com.flow.yandexmusic.ui.components.FlowImagePipeline
@@ -117,6 +118,7 @@ import javax.inject.Inject
 @Serializable object SettingsRoute
 @Serializable data class PlaylistDetailRoute(val uid: String, val kind: Int)
 @Serializable data class ArtistRoute(val artistId: String)
+@Serializable data class ArtistTracksRoute(val artistId: String, val artistName: String)
 @Serializable data class AlbumRoute(val albumId: String)
 @Serializable object ChartRoute
 @Serializable object OfflineDownloadsRoute
@@ -320,6 +322,19 @@ fun FlowMainShell(
                         val route = entry.toRoute<ArtistRoute>()
                         ArtistScreen(
                             artistId = route.artistId,
+                            catalogRepository = viewModel.catalogRepository,
+                            coordinator = coordinator,
+                            onOpenAllTracks = { id, name ->
+                                navController.navigate(ArtistTracksRoute(id, name))
+                            },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable<ArtistTracksRoute> { entry ->
+                        val route = entry.toRoute<ArtistTracksRoute>()
+                        ArtistTracksScreen(
+                            artistId = route.artistId,
+                            artistName = route.artistName,
                             catalogRepository = viewModel.catalogRepository,
                             coordinator = coordinator,
                             onBack = { navController.popBackStack() }

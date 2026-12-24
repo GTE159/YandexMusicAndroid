@@ -119,6 +119,8 @@ class FlowSyncAssetManager internal constructor(
     @Volatile
     var requestSender: (suspend (AssetRequestPayload) -> Boolean)? = null
 
+    internal var coverEncoder: (source: ByteArray, maxDimension: Int, quality: Int) -> ByteArray? = ::encodeResizedJpeg
+
     init {
         cacheDir.mkdirs()
     }
@@ -332,9 +334,23 @@ class FlowSyncAssetManager internal constructor(
 
     // MARK: - Sender-Side Preparation
 
+    enum class CoverTransferChannel {
+        LAN,
+        BLE_L2CAP,
+        BLE_GATT
+    }
+
     suspend fun prepareCoverForRequest(
         request: AssetRequestPayload,
         isBleWithoutL2cap: Boolean
+    ): PreparedCover? = prepareCoverForRequest(
+        request = request,
+        channel = if (isBleWithoutL2cap) CoverTransferChannel.BLE_GATT else CoverTransferChannel.BLE_L2CAP
+    )
+
+    suspend fun prepareCoverForRequest(
+        request: AssetRequestPayload,
+        channel: CoverTransferChannel
     ): PreparedCover? = withContext(Dispatchers.IO) {
         val cleanId = OfflineTrackID.clean(request.trackId)
         val coverUri = request.coverUri?.takeIf { it.isNotBlank() }
@@ -351,7 +367,12 @@ class FlowSyncAssetManager internal constructor(
 
         // 3. Coil disk cache / Network (4s timeout)
         if (rawBytes == null && coverUri != null) {
-            val url = YMCoverURLBuilder.buildUrl(coverUri, YMCoverSize.ARTWORK)
+            val coverSize = if (channel == CoverTransferChannel.LAN && request.kind != FlowSyncAssetKind.COVER_THUMB) {
+                YMCoverSize.LARGE
+            } else {
+                YMCoverSize.ARTWORK
+            }
+            val url = YMCoverURLBuilder.buildUrl(coverUri, coverSize)
             if (url != null) {
                 rawBytes = readFromCoilDiskCache(url) ?: fetchUrlWithTimeout(url, 4_000L)
             }
@@ -359,6 +380,19 @@ class FlowSyncAssetManager internal constructor(
 
         val source = rawBytes ?: return@withContext null
 
+        if (channel == CoverTransferChannel.LAN && request.kind != FlowSyncAssetKind.COVER_THUMB) {
+            if (source.size <= 512 * 1024) {
+                return@withContext PreparedCover(source)
+            }
+            val lanJpeg = coverEncoder(
+                source,
+                maxOf(request.maxDimensionPx ?: 600, 600),
+                92
+            )
+            return@withContext lanJpeg?.let { PreparedCover(it) }
+        }
+
+        val isBleWithoutL2cap = channel == CoverTransferChannel.BLE_GATT
         val maxDim: Int
         val maxBytes: Int
         val quality1: Int
@@ -376,13 +410,13 @@ class FlowSyncAssetManager internal constructor(
             quality1 = 78
         }
 
-        val jpeg1 = encodeResizedJpeg(source, maxDim, quality1)
+        val jpeg1 = coverEncoder(source, maxDim, quality1)
         if (jpeg1 != null && jpeg1.size <= maxBytes) {
             return@withContext PreparedCover(jpeg1)
         }
 
         val quality2 = if (isBleWithoutL2cap) 50 else 62
-        val jpeg2 = encodeResizedJpeg(source, maxDim, quality2)
+        val jpeg2 = coverEncoder(source, maxDim, quality2)
         if (jpeg2 != null && jpeg2.size <= maxBytes) {
             return@withContext PreparedCover(jpeg2)
         }
@@ -392,7 +426,7 @@ class FlowSyncAssetManager internal constructor(
             isBleWithoutL2cap -> 160
             else -> 256
         }
-        val jpeg3 = encodeResizedJpeg(source, smallerDim, quality2)
+        val jpeg3 = coverEncoder(source, smallerDim, quality2)
         if (jpeg3 != null && jpeg3.size <= maxBytes) {
             return@withContext PreparedCover(jpeg3)
         }

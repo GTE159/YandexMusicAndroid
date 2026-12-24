@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -205,6 +206,78 @@ class FlowSyncL2capAndAssetTests {
             val norm100 = FlowSyncAssetManager.AssetKey.normalizeCoverUri("https://avatars.yandex.net/get-music-content/1/2/100x100")
             assertEquals("avatars.yandex.net/get-music-content/1/2/%%", norm400)
             assertEquals(norm400, norm100)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prepareCoverForRequestSkipsCompressionOnLanAndEnforcesBleLimits() = runBlocking {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "flowsync_cover_chan_test_${UUID.randomUUID()}")
+        try {
+            val mgr = FlowSyncAssetManager(
+                cacheDir = tmpDir,
+                offlineStorageStore = null,
+                flowImagePipeline = null,
+                networkClient = null,
+                okHttpClient = null
+            )
+
+            // 120 KB cover (> 48 KB BLE_L2CAP limit, <= 512 KB LAN passthrough limit)
+            val mediumCoverBytes = ByteArray(120 * 1024) { (it and 0x7F).toByte() }
+            mgr.requestSender = { req ->
+                mgr.handleIncomingAssetResponse(
+                    AssetResponsePayload(
+                        requestId = req.requestId,
+                        kind = req.kind,
+                        trackId = req.trackId,
+                        coverUri = req.coverUri,
+                        found = true,
+                        mimeType = "image/jpeg",
+                        dataBase64 = Base64.getEncoder().encodeToString(mediumCoverBytes)
+                    )
+                )
+                true
+            }
+            assertNotNull(mgr.fetchCoverFromPeer("track-lan", "avatars.yandex.net/get-music-content/9/9/%%", preferL2cap = false))
+
+            val encoderCalls = mutableListOf<Pair<Int, Int>>()
+            mgr.coverEncoder = { _, maxDim, quality ->
+                encoderCalls.add(maxDim to quality)
+                val size = when {
+                    maxDim >= 600 -> 180 * 1024
+                    maxDim <= 192 -> 10 * 1024
+                    else -> 32 * 1024
+                }
+                ByteArray(size) { 0x42 }
+            }
+
+            val req = AssetRequestPayload(
+                requestId = "r-1",
+                kind = FlowSyncAssetKind.COVER,
+                trackId = "track-lan",
+                coverUri = "avatars.yandex.net/get-music-content/9/9/%%",
+                maxDimensionPx = 320,
+                preferL2cap = true
+            )
+
+            // LAN: must NOT compress or resize <= 512 KB source
+            val lanPrepared = mgr.prepareCoverForRequest(req, FlowSyncAssetManager.CoverTransferChannel.LAN)
+            assertNotNull(lanPrepared)
+            assertArrayEquals(mediumCoverBytes, lanPrepared!!.jpegBytes)
+            assertTrue(encoderCalls.isEmpty())
+
+            // BLE_L2CAP: <= 320px and <= 48 KB
+            val l2capPrepared = mgr.prepareCoverForRequest(req, FlowSyncAssetManager.CoverTransferChannel.BLE_L2CAP)
+            assertNotNull(l2capPrepared)
+            assertTrue(l2capPrepared!!.jpegBytes.size <= 48 * 1024)
+            assertTrue(encoderCalls.last().first <= 320)
+
+            // BLE_GATT: <= 192px and <= 14 KB
+            val gattPrepared = mgr.prepareCoverForRequest(req, FlowSyncAssetManager.CoverTransferChannel.BLE_GATT)
+            assertNotNull(gattPrepared)
+            assertTrue(gattPrepared!!.jpegBytes.size <= 14 * 1024)
+            assertTrue(encoderCalls.last().first <= 192)
         } finally {
             tmpDir.deleteRecursively()
         }

@@ -1,22 +1,22 @@
 package com.flow.yandexmusic.audio.service
 
-import androidx.annotation.OptIn
-
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.media3.common.Player
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DataSourceBitmapLoader
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -25,8 +25,11 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.flow.yandexmusic.MainActivity
 import com.flow.yandexmusic.R
+import com.flow.yandexmusic.audio.state.FlowRepeatMode
 import com.flow.yandexmusic.audio.state.PlaybackController
 import com.flow.yandexmusic.sync.FlowSyncCoordinator
+import com.flow.yandexmusic.sync.PlaybackStateSnapshot
+import com.flow.yandexmusic.ui.components.FlowImagePipeline
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -34,12 +37,11 @@ import com.google.common.util.concurrent.ListeningExecutorService
 import com.google.common.util.concurrent.MoreExecutors
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.concurrent.Executors
-import okhttp3.OkHttpClient
 import javax.inject.Inject
 
 /**
- * Background playback MediaSessionService integrating dual-ExoPlayer crossfade,
- * custom Like command button, notification artwork, and lockscreen/BT controls.
+ * Background playback MediaSessionService integrating a single permanent [FlowUnifiedSessionPlayer],
+ * artwork preloading/decoding, custom Like command button, and clean Media3 notification/headset routing.
  */
 @AndroidEntryPoint
 @OptIn(UnstableApi::class)
@@ -55,13 +57,15 @@ class FlowPlaybackService : MediaSessionService() {
     lateinit var flowSyncCoordinator: FlowSyncCoordinator
 
     @Inject
-    lateinit var okHttpClient: OkHttpClient
+    lateinit var flowImagePipeline: FlowImagePipeline
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaSession: MediaSession? = null
-    private var remoteSyncPlayer: RemoteSyncPlayer? = null
-    private var localSessionPlayer: FlowSessionPlayer? = null
+    private var unifiedSessionPlayer: FlowUnifiedSessionPlayer? = null
     private var lastLikedButtonState: Boolean? = null
     private var bitmapExecutor: ListeningExecutorService? = null
+    private var sessionBitmapLoader: FlowSessionBitmapLoader? = null
+    private var mediaButtonDispatcher: MediaButtonDispatchController? = null
 
     @UnstableApi
     override fun onCreate() {
@@ -72,23 +76,50 @@ class FlowPlaybackService : MediaSessionService() {
         }
         setMediaNotificationProvider(notificationProvider)
         playbackController.setPlaybackServiceActive(true)
-
-        val primaryPlayer = orchestrator.ensureInitialized()
-        val remotePlayer = RemoteSyncPlayer(
-            delegate = flowSyncCoordinator,
-            looper = Looper.getMainLooper()
-        )
-        remoteSyncPlayer = remotePlayer
-        val initialSessionPlayer: Player = if (flowSyncCoordinator.isRemoteControlled) {
-            remotePlayer
-        } else {
-            getOrCreateSessionPlayer(primaryPlayer)
-        }
+        orchestrator.ensureInitialized()
 
         val executor = MoreExecutors.listeningDecorator(Executors.newCachedThreadPool())
         bitmapExecutor = executor
-        val artworkBitmapLoader = CacheBitmapLoader(
-            DataSourceBitmapLoader(executor, OkHttpDataSource.Factory(okHttpClient))
+        val artworkBitmapLoader = FlowSessionBitmapLoader(
+            context = applicationContext,
+            imagePipeline = flowImagePipeline,
+            executor = executor
+        )
+        sessionBitmapLoader = artworkBitmapLoader
+
+        val localDelegate = object : LocalSessionPlayerDelegate {
+            override fun onPlay() = playbackController.play()
+            override fun onPause() = playbackController.pause()
+            override fun onSeekToSeconds(seconds: Double) = playbackController.seekToSeconds(seconds)
+            override fun onNext() = playbackController.next()
+            override fun onPrevious() = playbackController.previous()
+            override fun onSetRepeatMode(mode: FlowRepeatMode) = playbackController.setRepeatMode(mode)
+            override fun onToggleShuffle() = playbackController.toggleShuffle()
+            override fun liveDurationMs(): Long = playbackController.localDurationMs()
+        }
+
+        val sessionPlayer = FlowUnifiedSessionPlayer.create(
+            localDelegate = localDelegate,
+            remoteDelegate = flowSyncCoordinator,
+            bitmapLoader = artworkBitmapLoader,
+            mainExecutor = ContextCompat.getMainExecutor(this),
+            looper = Looper.getMainLooper()
+        )
+        unifiedSessionPlayer = sessionPlayer
+
+        mediaButtonDispatcher = MediaButtonDispatchController(
+            handler = mainHandler,
+            onPlay = { sessionPlayer.play() },
+            onPause = { sessionPlayer.pause() },
+            onTogglePlayPause = {
+                if (sessionPlayer.playWhenReady) {
+                    sessionPlayer.pause()
+                } else {
+                    sessionPlayer.play()
+                }
+            },
+            onNext = { sessionPlayer.seekToNext() },
+            onPrevious = { sessionPlayer.seekToPrevious() }
         )
 
         val launchIntent = PendingIntent.getActivity(
@@ -110,20 +141,62 @@ class FlowPlaybackService : MediaSessionService() {
                     .add(SessionCommand(CUSTOM_COMMAND_TOGGLE_LIKE, Bundle.EMPTY))
                     .build()
                 val playerCommands = base.availablePlayerCommands.buildUpon()
-                    .add(Player.COMMAND_PLAY_PAUSE)
-                    .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                    .add(Player.COMMAND_SEEK_TO_NEXT)
-                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                    .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
-                    .add(Player.COMMAND_GET_METADATA)
-                    .add(Player.COMMAND_GET_TIMELINE)
+                    .addAll(*UnifiedSessionCore.BASE_GUARANTEED_COMMANDS)
                     .build()
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(sessionCommands)
                     .setAvailablePlayerCommands(playerCommands)
                     .build()
+            }
+
+            override fun onMediaButtonEvent(
+                session: MediaSession,
+                controllerInfo: MediaSession.ControllerInfo,
+                mediaButtonEvent: Intent
+            ): Boolean {
+                if (mediaButtonEvent.action != Intent.ACTION_MEDIA_BUTTON) {
+                    return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+                }
+                val keyEvent = IntentCompat.getParcelableExtra(
+                    mediaButtonEvent,
+                    Intent.EXTRA_KEY_EVENT,
+                    KeyEvent::class.java
+                ) ?: return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+
+                val keyCode = keyEvent.keyCode
+                val isMediaKey = keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD ||
+                    keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD
+
+                if (!isMediaKey) {
+                    return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+                }
+
+                // Media3 1.8.0 handles PLAY_PAUSE/PLAY/PAUSE/STOP/NEXT/PREVIOUS/SKIP_* cleanly,
+                // but drops single-tap KEYCODE_HEADSETHOOK in applyMediaButtonKeyEvent().
+                // Intercept only HEADSETHOOK or cold-start events before notification controller connects.
+                val needsLocalDispatch = keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+                    session.mediaNotificationControllerInfo == null
+                if (!needsLocalDispatch) {
+                    return false
+                }
+
+                val dispatcher = mediaButtonDispatcher
+                    ?: return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+                val isLegacyController =
+                    controllerInfo.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+                return dispatcher.handleKeyEvent(
+                    action = keyEvent.action,
+                    keyCode = keyEvent.keyCode,
+                    repeatCount = keyEvent.repeatCount,
+                    enableDoubleTapDetection = isLegacyController
+                )
             }
 
             override fun onCustomCommand(
@@ -141,7 +214,7 @@ class FlowPlaybackService : MediaSessionService() {
             }
         }
 
-        val session = MediaSession.Builder(this, initialSessionPlayer)
+        val session = MediaSession.Builder(this, sessionPlayer)
             .setId("flow_yandex_music_session")
             .setSessionActivity(launchIntent)
             .setCallback(callback)
@@ -151,31 +224,66 @@ class FlowPlaybackService : MediaSessionService() {
         mediaSession = session
         addSession(session)
         playbackController.setSessionPlatformToken(session.platformToken)
+        playbackController.setSessionArtworkPreloader { uri ->
+            sessionBitmapLoader?.preload(uri)
+        }
         updateLikeButton(playbackController.isCurrentTrackLiked())
 
-        orchestrator.setSessionPlayerSwapCallback { newActivePlayer ->
-            if (!flowSyncCoordinator.isRemoteControlled) {
-                val wrapped = getOrCreateSessionPlayer(newActivePlayer)
-                if (mediaSession?.player !== wrapped) {
-                    mediaSession?.player = wrapped
-                }
-                updateLikeButton(playbackController.isCurrentTrackLiked())
+        playbackController.setLocalSessionStateObserver { mirror, switchToLocal ->
+            sessionPlayer.syncLocalState(mirror, switchToLocal = switchToLocal)
+            if (mirror.track != null) {
+                cancelLegacyFallbackNotification()
             }
-        }
-        flowSyncCoordinator.attachPlaybackServiceObserver(remotePlayer) { isRemote, activeRemote ->
-            val targetPlayer: Player = if (isRemote && activeRemote != null) {
-                activeRemote
-            } else {
-                getOrCreateSessionPlayer(orchestrator.activePlayer())
-            }
-            if (mediaSession?.player !== targetPlayer) {
-                mediaSession?.player = targetPlayer
-            }
-            updateLikeButton(playbackController.isCurrentTrackLiked())
         }
         playbackController.setSessionLikeStateObserver { liked ->
             updateLikeButton(liked)
         }
+
+        flowSyncCoordinator.attachUnifiedSessionObserver(
+            object : FlowSyncCoordinator.UnifiedSessionSyncObserver {
+                override fun onSwitchToLocalMode() {
+                    sessionPlayer.syncLocalState(
+                        mirror = playbackController.buildLocalSessionMirror(),
+                        switchToLocal = true
+                    )
+                    updateLikeButton(playbackController.isCurrentTrackLiked())
+                }
+
+                override fun onRemoteSnapshot(
+                    snapshot: PlaybackStateSnapshot,
+                    compensatedPositionMs: Long,
+                    preserveVolume: Boolean,
+                    switchToRemote: Boolean
+                ) {
+                    sessionPlayer.updateRemoteSnapshot(
+                        snapshot = snapshot,
+                        compensatedPositionMs = compensatedPositionMs,
+                        preserveVolume = preserveVolume,
+                        switchToRemote = switchToRemote
+                    )
+                    if (snapshot.currentTrack != null) {
+                        cancelLegacyFallbackNotification()
+                    }
+                    updateLikeButton(snapshot.currentTrack?.isLiked ?: false)
+                }
+
+                override fun onRemoteTrackArtwork(trackId: String, jpegBytes: ByteArray) {
+                    sessionPlayer.updateRemoteTrackArtwork(trackId, jpegBytes)
+                }
+
+                override fun onRemoteInterpolatedPosition(positionMs: Long) {
+                    sessionPlayer.updateRemoteInterpolatedPosition(positionMs)
+                }
+
+                override fun onRemoteMarkPaused() {
+                    sessionPlayer.markRemotePaused()
+                }
+
+                override fun onRemoteClearState() {
+                    sessionPlayer.clearRemoteState()
+                }
+            }
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -183,30 +291,26 @@ class FlowPlaybackService : MediaSessionService() {
         playbackController.markServiceCommandStarted()
         val session = mediaSession
         val startedInForeground = intent?.getBooleanExtra(EXTRA_STARTED_IN_FOREGROUND, false) == true
-        if (startedInForeground) {
-            // Ensure Android's foreground-service contract is satisfied synchronously on ID 1001;
-            // Media3 replaces this notification in-place on DEFAULT_NOTIFICATION_ID as soon as active.
-            if (!isPlaybackOngoing) {
-                postFallbackForegroundNotification()
-            } else if (session != null && session.player.mediaItemCount > 0) {
+        if (startedInForeground && !isPlaybackOngoing) {
+            if (session != null && session.player.mediaItemCount > 0) {
+                cancelLegacyFallbackNotification()
                 onUpdateNotification(session, true)
+            } else {
+                postColdStartFallbackNotification()
             }
         }
         return result
     }
 
-    private fun postFallbackForegroundNotification() {
+    private fun postColdStartFallbackNotification() {
         val nm = getSystemService(NotificationManager::class.java)
-        if (nm != null) {
-            nm.cancel(LEGACY_FALLBACK_NOTIFICATION_ID)
-            if (nm.getNotificationChannel(FALLBACK_CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    FALLBACK_CHANNEL_ID,
-                    "Воспроизведение",
-                    NotificationManager.IMPORTANCE_LOW
-                )
-                nm.createNotificationChannel(channel)
-            }
+        if (nm != null && nm.getNotificationChannel(FALLBACK_CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                FALLBACK_CHANNEL_ID,
+                "Воспроизведение",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
         }
         val currentTrack = playbackController.currentTrack.value
         val title = currentTrack?.displayTitle?.takeIf { it.isNotBlank() } ?: "flow~"
@@ -218,15 +322,28 @@ class FlowPlaybackService : MediaSessionService() {
             .setSilent(true)
             .setOngoing(false)
             .build()
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
         ServiceCompat.startForeground(
             this,
-            DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+            LEGACY_FALLBACK_NOTIFICATION_ID,
             notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            fgType
         )
     }
 
+    private fun cancelLegacyFallbackNotification() {
+        getSystemService(NotificationManager::class.java)?.cancel(LEGACY_FALLBACK_NOTIFICATION_ID)
+    }
+
     private fun updateLikeButton(isLiked: Boolean) {
+        if (Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { updateLikeButton(isLiked) }
+            return
+        }
         if (lastLikedButtonState == isLiked) return
         val session = mediaSession ?: return
         lastLikedButtonState = isLiked
@@ -238,43 +355,27 @@ class FlowPlaybackService : MediaSessionService() {
         session.setMediaButtonPreferences(ImmutableList.of(likeButton))
     }
 
-    private fun getOrCreateSessionPlayer(delegate: Player): FlowSessionPlayer {
-        val existing = localSessionPlayer
-        if (existing != null && existing.wrappedDelegate === delegate) {
-            return existing
-        }
-        return FlowSessionPlayer(
-            delegate = delegate,
-            onPlayAction = { playbackController.play() },
-            onPauseAction = { playbackController.pause() },
-            onSeekToSecondsAction = { sec -> playbackController.seekToSeconds(sec) },
-            onNextAction = { playbackController.next() },
-            onPreviousAction = { playbackController.previous() }
-        ).also { created ->
-            localSessionPlayer = created
-        }
-    }
-
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            stopSelf()
-        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        mediaButtonDispatcher?.clearPendingPlayPause()
+        mediaButtonDispatcher = null
         playbackController.setSessionPlatformToken(null)
         playbackController.setPlaybackServiceActive(false)
         flowSyncCoordinator.detachPlaybackServiceObserver()
-        orchestrator.setSessionPlayerSwapCallback(null)
         playbackController.setSessionLikeStateObserver(null)
-        localSessionPlayer = null
+        playbackController.setLocalSessionStateObserver(null)
+        playbackController.setSessionArtworkPreloader(null)
+        sessionBitmapLoader = null
+        unifiedSessionPlayer = null
         lastLikedButtonState = null
-        remoteSyncPlayer = null
         bitmapExecutor?.shutdownNow()
         bitmapExecutor = null
         mediaSession?.run {
